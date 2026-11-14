@@ -2845,10 +2845,8 @@ fn build_native_menu(lang: Lang) -> Option<NativeMenu> {
     edit_menu.append(&match_bangumi_m).ok()?;
     menu.append(&edit_menu).ok()?;
 
-    // Help menu: About moved here from the app menu, plus a
-    // link to the author's homepage. The
-    // GitHub entry is a placeholder — VideoTag has no repo
-    // yet; it gets a real URL (and handler) at open-source time.
+    // Help menu: About moved here from the app menu, plus links
+    // to the author's homepage and the GitHub repo.
     let help_menu = Submenu::new(t(lang, "帮助", "Help"), true);
     let homepage = MenuItem::new(t(lang, "作者主页", "Author's Homepage"), true, None);
     let github = MenuItem::new(t(lang, "在GitHub上查看", "View on GitHub"), true, None);
@@ -2961,8 +2959,7 @@ impl VideoTagApp {
             } else if id == &homepage_id {
                 open_url("https://mrben.net");
             } else if id == &github_id {
-                // Placeholder until the VideoTag repo exists:
-                // no destination yet.
+                open_url("https://github.com/i-love-osaka/VideoTag");
             }
         }
     }
