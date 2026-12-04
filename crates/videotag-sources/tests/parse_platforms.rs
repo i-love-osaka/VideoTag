@@ -107,12 +107,12 @@ fn tvdb_fill_episode_gaps_from_english() {
     // Chinese listing: episode present, title untranslated (""),
     // date known. English listing supplies the title.
     let mut primary = vec![(1u32, vec![
-        Episode { number: 1, title: String::new(), air_date: Some("2004-10-03".into()) },
-        Episode { number: 2, title: "主妇的抉择".into(), air_date: None },
+        Episode { number: 1, title: String::new(), air_date: Some("2004-10-03".into()), overview: String::new() },
+        Episode { number: 2, title: "主妇的抉择".into(), air_date: None, overview: String::new() },
     ])];
     let fallback = vec![(1u32, vec![
-        Episode { number: 1, title: "Pilot".into(), air_date: Some("2004-10-03".into()) },
-        Episode { number: 2, title: "Ah, But Underneath".into(), air_date: Some("2004-10-10".into()) },
+        Episode { number: 1, title: "Pilot".into(), air_date: Some("2004-10-03".into()), overview: String::new() },
+        Episode { number: 2, title: "Ah, But Underneath".into(), air_date: Some("2004-10-10".into()), overview: String::new() },
     ])];
     tvdb::fill_episode_gaps(&mut primary, &fallback);
     assert_eq!(primary[0].1[0].title, "Pilot");

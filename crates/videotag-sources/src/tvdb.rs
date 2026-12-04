@@ -80,8 +80,7 @@ fn login(creds: &TvdbCredentials) -> Result<String> {
             .to_string();
         return Err(SourceError::Api { status, message });
     }
-    let value = parsed
-        .map_err(|e| SourceError::Parse(format!("invalid JSON from TVDB: {e}")))?;
+    let value = parsed.map_err(|e| SourceError::Parse(format!("invalid JSON from TVDB: {e}")))?;
     parse_login_token(&value)
         .ok_or_else(|| SourceError::Parse("TVDB login response has no token".to_string()))
 }
@@ -98,11 +97,7 @@ fn bearer(creds: &TvdbCredentials, force_fresh: bool) -> Result<String> {
     }
     let token = login(creds)?;
     if let Ok(mut guard) = TOKEN_CACHE.lock() {
-        *guard = Some((
-            creds.api_key.clone(),
-            creds.pin.clone(),
-            token.clone(),
-        ));
+        *guard = Some((creds.api_key.clone(), creds.pin.clone(), token.clone()));
     }
     Ok(token)
 }
@@ -137,8 +132,8 @@ fn authed_get(creds: &TvdbCredentials, url: &str) -> Result<Option<Value>> {
                 .to_string();
             return Err(SourceError::Api { status, message });
         }
-        let value = parsed
-            .map_err(|e| SourceError::Parse(format!("invalid JSON from TVDB: {e}")))?;
+        let value =
+            parsed.map_err(|e| SourceError::Parse(format!("invalid JSON from TVDB: {e}")))?;
         return Ok(Some(value));
     }
     Err(SourceError::Api {
@@ -245,6 +240,12 @@ pub fn parse_search_candidate(v: &Value, media_type: MediaType) -> Option<Candid
         vote_average: 0.0,
         vote_count: 0,
         english_title: String::new(),
+        poster_path: String::new(),
+        backdrop_path: String::new(),
+        logo_path: String::new(),
+        genres: Vec::new(),
+        directors: Vec::new(),
+        cast: Vec::new(),
     })
 }
 
@@ -302,13 +303,16 @@ pub fn parse_extended(v: &Value, media_type: MediaType, chinese: bool) -> Option
         original_title: name.clone(),
         year: year_of(data),
         overview,
-        popularity: data
-            .get("score")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
+        popularity: data.get("score").and_then(Value::as_f64).unwrap_or(0.0),
         vote_average: 0.0,
         vote_count: 0,
         english_title: name,
+        poster_path: String::new(),
+        backdrop_path: String::new(),
+        logo_path: String::new(),
+        genres: Vec::new(),
+        directors: Vec::new(),
+        cast: Vec::new(),
     })
 }
 
@@ -325,8 +329,7 @@ pub fn parse_episodes_page(v: &Value) -> (Vec<(u32, Episode)>, Option<String>) {
             items
                 .iter()
                 .filter_map(|item| {
-                    let season =
-                        item.get("seasonNumber")?.as_u64()? as u32;
+                    let season = item.get("seasonNumber")?.as_u64()? as u32;
                     // The live API names this field "number";
                     // "episodeNumber" was a docs-based guess
                     // that silently dropped every episode.
@@ -348,6 +351,7 @@ pub fn parse_episodes_page(v: &Value) -> (Vec<(u32, Episode)>, Option<String>) {
                             number,
                             title: str_field(item, "name"),
                             air_date,
+                            overview: String::new(),
                         },
                     ))
                 })
@@ -420,22 +424,14 @@ fn get_by_id(
         MediaType::Movie => format!("{BASE}/movies/{id}/extended"),
     };
     match authed_get(creds, &path)? {
-        Some(v) => Ok(parse_extended(
-            &v,
-            media_type,
-            lang == TmdbLanguage::ZhCn,
-        )),
+        Some(v) => Ok(parse_extended(&v, media_type, lang == TmdbLanguage::ZhCn)),
         None => Ok(None),
     }
 }
 
 /// Fetch one series by TVDB id (extended record). `Ok(None)`
 /// means TVDB has no such id.
-pub fn get_tv(
-    creds: &TvdbCredentials,
-    id: u64,
-    lang: TmdbLanguage,
-) -> Result<Option<Candidate>> {
+pub fn get_tv(creds: &TvdbCredentials, id: u64, lang: TmdbLanguage) -> Result<Option<Candidate>> {
     get_by_id(creds, MediaType::Tv, id, lang)
 }
 
@@ -456,10 +452,23 @@ fn fetch_episode_listing(
     series_id: u64,
     code: &str,
 ) -> Result<Vec<(u32, Episode)>> {
-    let mut url = Some(format!(
-        "{BASE}/series/{series_id}/episodes/default/{code}"
-    ));
     let mut flat: Vec<(u32, Episode)> = Vec::new();
+    fetch_episode_listing_paged(creds, series_id, code, &mut |page| {
+        flat.extend(page);
+    })?;
+    Ok(flat)
+}
+
+/// The episode listing, page by page: each page's episodes are
+/// handed to `on_page` as soon as they arrive (the listing is
+/// ordered by season, then episode).
+fn fetch_episode_listing_paged(
+    creds: &TvdbCredentials,
+    series_id: u64,
+    code: &str,
+    on_page: &mut dyn FnMut(Vec<(u32, Episode)>),
+) -> Result<()> {
+    let mut url = Some(format!("{BASE}/series/{series_id}/episodes/default/{code}"));
     let mut pages = 0;
     while let Some(page_url) = url.take() {
         pages += 1;
@@ -469,13 +478,13 @@ fn fetch_episode_listing(
         match authed_get(creds, &page_url)? {
             Some(v) => {
                 let (eps, next) = parse_episodes_page(&v);
-                flat.extend(eps);
+                on_page(eps);
                 url = next;
             }
             None => break, // 404: no listing in this language
         }
     }
-    Ok(flat)
+    Ok(())
 }
 
 fn bucket_episodes(flat: Vec<(u32, Episode)>) -> Vec<(u32, Vec<Episode>)> {
@@ -497,10 +506,7 @@ fn bucket_episodes(flat: Vec<(u32, Episode)>) -> Vec<(u32, Vec<Episode>)> {
 /// often carries the episode but leaves its name untranslated
 /// (null) — the English listing supplies it (verified
 /// against the live API).
-pub fn fill_episode_gaps(
-    primary: &mut [(u32, Vec<Episode>)],
-    fallback: &[(u32, Vec<Episode>)],
-) {
+pub fn fill_episode_gaps(primary: &mut [(u32, Vec<Episode>)], fallback: &[(u32, Vec<Episode>)]) {
     fn title_missing(e: &Episode) -> bool {
         e.title.is_empty()
     }
@@ -535,11 +541,33 @@ pub fn get_episodes(
     series_id: u64,
     lang: TmdbLanguage,
 ) -> Result<Vec<(u32, Vec<Episode>)>> {
+    get_episodes_streaming(creds, series_id, lang, &mut |_| {})
+}
+
+/// Like `get_episodes`, but each fetched page's episodes are
+/// also reported (bucketed by season) as they arrive, so a
+/// caller can start using a series' early seasons while the
+/// later pages are still downloading. When the fallback
+/// language fills gaps at the end, the corrected full set is
+/// reported once more as a final chunk.
+pub fn get_episodes_streaming(
+    creds: &TvdbCredentials,
+    series_id: u64,
+    lang: TmdbLanguage,
+    on_chunk: &mut dyn FnMut(Vec<(u32, Vec<Episode>)>),
+) -> Result<Vec<(u32, Vec<Episode>)>> {
     let (primary, fallback) = match lang {
         TmdbLanguage::ZhCn => ("zho", Some("eng")),
         TmdbLanguage::EnUs => ("eng", None),
     };
-    let mut result = bucket_episodes(fetch_episode_listing(creds, series_id, primary)?);
+    let mut flat: Vec<(u32, Episode)> = Vec::new();
+    fetch_episode_listing_paged(creds, series_id, primary, &mut |page| {
+        if !page.is_empty() {
+            on_chunk(bucket_episodes(page.clone()));
+        }
+        flat.extend(page);
+    })?;
+    let mut result = bucket_episodes(flat);
     if let Some(code) = fallback {
         let incomplete = result.is_empty()
             || result.iter().any(|(_, eps)| {
@@ -555,6 +583,7 @@ pub fn get_episodes(
                 } else {
                     fill_episode_gaps(&mut result, &fb);
                 }
+                on_chunk(result.clone());
             }
         }
     }

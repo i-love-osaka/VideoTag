@@ -1129,8 +1129,7 @@ pub fn parse_file_path(input: &str) -> ParsedName {
         // "101次求婚-TMDB48455" belongs to that show, it is not a
         // work called "01".
         let file_title_meaningless = is_unsearchable_title(&parsed.title);
-        let dir_title_wins =
-            file_title_meaningless && !is_unsearchable_title(&dir_parsed.title);
+        let dir_title_wins = file_title_meaningless && !is_unsearchable_title(&dir_parsed.title);
         if dir_title_wins {
             parsed.title = dir_parsed.title.clone();
         }
@@ -1351,9 +1350,7 @@ impl MediaInfo {
 
     /// Nothing usable was found (no video or audio stream).
     pub fn is_empty(&self) -> bool {
-        self.resolution.is_none()
-            && self.video_codec.is_none()
-            && self.audio_codec.is_none()
+        self.resolution.is_none() && self.video_codec.is_none() && self.audio_codec.is_none()
     }
 }
 
@@ -1868,11 +1865,744 @@ pub fn build_tv_library_path(
 }
 
 // ---------------------------------------------------------------------------
+// Companion files: Kodi NFO documents + local artwork names
+//
+// Feiniu (and Kodi) read local NFO/artwork *instead of* scraping
+// when the files sit next to the video with EXACTLY the video's
+// file-name stem — case included. These builders are pure: the
+// app supplies the matched metadata and the new stem, and writes
+// or downloads whatever comes back.
+
+/// Escape a string for XML element text: `&`, `<`, `>` (plus
+/// quotes, harmless in text and needed if a value is ever reused
+/// in an attribute).
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Everything a movie / tvshow NFO needs, mirrored from the
+/// matched catalogue record (TMDB in practice).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NfoWork {
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub directors: Vec<String>,
+    /// (actor name, character name) pairs, billing order.
+    pub cast: Vec<(String, String)>,
+    /// TMDB vote average; written as `<rating>` only when
+    /// `vote_count` is non-zero.
+    pub vote_average: f64,
+    pub vote_count: u64,
+    /// The work's TMDB id — the `<uniqueid type="tmdb">` value
+    /// media centers key on, so it must be exact.
+    pub tmdb_id: u64,
+}
+
+fn nfo_header(root: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>\n")
+}
+
+fn push_work_fields(out: &mut String, work: &NfoWork, title_tag: &str) {
+    out.push_str(&format!(
+        "  <{title_tag}>{}</{title_tag}>\n",
+        xml_escape(&work.title)
+    ));
+    if !work.original_title.trim().is_empty() && work.original_title != work.title {
+        out.push_str(&format!(
+            "  <originaltitle>{}</originaltitle>\n",
+            xml_escape(&work.original_title)
+        ));
+    }
+    if let Some(year) = work.year {
+        out.push_str(&format!("  <year>{year}</year>\n"));
+    }
+    if !work.overview.trim().is_empty() {
+        out.push_str(&format!("  <plot>{}</plot>\n", xml_escape(&work.overview)));
+    }
+    for genre in &work.genres {
+        if !genre.trim().is_empty() {
+            out.push_str(&format!("  <genre>{}</genre>\n", xml_escape(genre)));
+        }
+    }
+    for director in &work.directors {
+        if !director.trim().is_empty() {
+            out.push_str(&format!(
+                "  <director>{}</director>\n",
+                xml_escape(director)
+            ));
+        }
+    }
+    for (actor, role) in &work.cast {
+        if actor.trim().is_empty() {
+            continue;
+        }
+        out.push_str("  <actor>\n");
+        out.push_str(&format!("    <name>{}</name>\n", xml_escape(actor)));
+        if !role.trim().is_empty() {
+            out.push_str(&format!("    <role>{}</role>\n", xml_escape(role)));
+        }
+        out.push_str("  </actor>\n");
+    }
+    if work.vote_count > 0 {
+        out.push_str("  <ratings>\n    <rating name=\"tmdb\" max=\"10\" default=\"true\">\n");
+        out.push_str(&format!("      <value>{:.1}</value>\n", work.vote_average));
+        out.push_str(&format!("      <votes>{}</votes>\n", work.vote_count));
+        out.push_str("    </rating>\n  </ratings>\n");
+        out.push_str(&format!("  <rating>{:.1}</rating>\n", work.vote_average));
+    }
+    if work.tmdb_id > 0 {
+        out.push_str(&format!(
+            "  <uniqueid type=\"tmdb\">{}</uniqueid>\n",
+            work.tmdb_id
+        ));
+        out.push_str(&format!("  <tmdbid>{}</tmdbid>\n", work.tmdb_id));
+    }
+}
+
+/// Kodi movie NFO (`<movie>`), written next to the video as
+/// `<video stem>.nfo`.
+pub fn build_movie_nfo(work: &NfoWork) -> String {
+    let mut out = nfo_header("movie");
+    push_work_fields(&mut out, work, "title");
+    out.push_str("</movie>\n");
+    out
+}
+
+/// Kodi series NFO (`<tvshow>`), written into the show's folder
+/// as `tvshow.nfo`.
+pub fn build_tvshow_nfo(work: &NfoWork) -> String {
+    let mut out = nfo_header("tvshow");
+    push_work_fields(&mut out, work, "title");
+    out.push_str("</tvshow>\n");
+    out
+}
+
+/// One episode's data for an `<episodedetails>` NFO.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NfoEpisode {
+    /// Episode title; empty falls back to the show-level builder
+    /// behaviour of omitting nothing — the app passes its
+    /// placeholder title in that case.
+    pub title: String,
+    pub show_title: String,
+    pub season: u32,
+    pub episode: u32,
+    /// Episode synopsis; the app falls back to the show overview
+    /// before calling when this would be empty.
+    pub overview: String,
+    pub air_date: Option<String>,
+    /// Show-level TMDB vote, repeated per episode like Kodi does.
+    pub vote_average: f64,
+    pub vote_count: u64,
+    /// The SHOW's TMDB id. Kodi's episodedetails uniqueid refers
+    /// to the episode on the provider when known; VideoTag does
+    /// not fetch per-episode TMDB ids, so it writes the show id
+    /// (documented here rather than inventing an episode id) —
+    /// media centers use it to anchor the episode to its show.
+    pub tmdb_show_id: u64,
+}
+
+/// Kodi episode NFO (`<episodedetails>`), written next to the
+/// episode file as `<episode stem>.nfo`.
+pub fn build_episode_nfo(ep: &NfoEpisode) -> String {
+    let mut out = nfo_header("episodedetails");
+    out.push_str(&format!("  <title>{}</title>\n", xml_escape(&ep.title)));
+    if !ep.show_title.trim().is_empty() {
+        out.push_str(&format!(
+            "  <showtitle>{}</showtitle>\n",
+            xml_escape(&ep.show_title)
+        ));
+    }
+    out.push_str(&format!("  <season>{}</season>\n", ep.season));
+    out.push_str(&format!("  <episode>{}</episode>\n", ep.episode));
+    if !ep.overview.trim().is_empty() {
+        out.push_str(&format!("  <plot>{}</plot>\n", xml_escape(&ep.overview)));
+    }
+    if let Some(date) = ep.air_date.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("  <aired>{}</aired>\n", xml_escape(date)));
+    }
+    if ep.vote_count > 0 {
+        out.push_str(&format!("  <rating>{:.1}</rating>\n", ep.vote_average));
+    }
+    if ep.tmdb_show_id > 0 {
+        out.push_str(&format!(
+            "  <uniqueid type=\"tmdb\">{}</uniqueid>\n",
+            ep.tmdb_show_id
+        ));
+    }
+    out.push_str("</episodedetails>\n");
+    out
+}
+
+/// NFO file name for a video stem: `<stem>.nfo`, stem case
+/// preserved exactly (media centers match case-sensitively).
+pub fn companion_nfo_name(video_stem: &str) -> String {
+    format!("{video_stem}.nfo")
+}
+
+/// Poster file name for a video stem: `<stem>-poster.jpg`.
+pub fn companion_poster_name(video_stem: &str) -> String {
+    format!("{video_stem}-poster.jpg")
+}
+
+/// Fanart (backdrop) file name for a video stem: `<stem>-fanart.jpg`.
+pub fn companion_fanart_name(video_stem: &str) -> String {
+    format!("{video_stem}-fanart.jpg")
+}
+
+/// Logo (clearlogo) file name for a video stem: `<stem>-logo.png`.
+/// Logos are transparent PNGs of the work's title treatment —
+/// media centers (Feiniu included) show them over the fanart
+/// on the details page.
+pub fn companion_logo_name(video_stem: &str) -> String {
+    format!("{video_stem}-logo.png")
+}
+
+/// The show-level NFO file name inside a TV work's folder.
+pub const TVSHOW_NFO_NAME: &str = "tvshow.nfo";
+
+/// The show-level poster file name inside a TV work's folder
+/// (Kodi/Feiniu series convention: ONE poster per show, not one
+/// per episode).
+pub const SHOW_POSTER_NAME: &str = "poster.jpg";
+
+/// The show-level fanart file name inside a TV work's folder.
+pub const SHOW_FANART_NAME: &str = "fanart.jpg";
+
+/// The show-level logo file name inside a TV work's folder.
+pub const SHOW_LOGO_NAME: &str = "logo.png";
+
+// ---------------------------------------------------------------------------
+// NFO documents: parse + rebuild (offline editor support)
+//
+// A dependency-free, tolerant reader for the Kodi NFO shape the
+// builders above emit (and that media centers write): it scans
+// for elements by name, ignores anything unknown, and treats
+// every field as optional. `build_nfo` writes a document back
+// in the SAME field order as the auto-generated NFO, so
+// hand-edited and generated files look alike.
+
+/// Which Kodi root a document carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfoKind {
+    Movie,
+    TvShow,
+    Episode,
+}
+
+impl NfoKind {
+    pub fn root_tag(self) -> &'static str {
+        match self {
+            NfoKind::Movie => "movie",
+            NfoKind::TvShow => "tvshow",
+            NfoKind::Episode => "episodedetails",
+        }
+    }
+}
+
+/// One editable NFO document: every field the offline editor
+/// exposes. Empty string / `None` means "not present".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NfoDoc {
+    pub kind: NfoKind,
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    /// Release / first-air date (`YYYY-MM-DD`) — `<premiered>`
+    /// for movie/tvshow, mirrored into episode `<aired>` flows
+    /// via `aired` below.
+    pub premiered: Option<String>,
+    pub plot: String,
+    pub genres: Vec<String>,
+    pub directors: Vec<String>,
+    /// (actor name, character name) pairs.
+    pub cast: Vec<(String, String)>,
+    pub rating: Option<f64>,
+    pub votes: Option<u64>,
+    /// uniqueid provider: `tmdb` / `imdb` / `tvdb` (free text in
+    /// the file; the editor offers those three).
+    pub uniqueid_type: String,
+    pub uniqueid: String,
+    // Episode-only fields.
+    pub show_title: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub aired: Option<String>,
+}
+
+impl Default for NfoKind {
+    fn default() -> Self {
+        NfoKind::Movie
+    }
+}
+
+/// Undo [`xml_escape`]: the five standard entities plus numeric
+/// character references.
+pub fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        let entity = &tail[1..end];
+        let decoded: Option<String> = match entity {
+            "amp" => Some("&".to_string()),
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#')?.parse::<u32>().ok())
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+        };
+        match decoded {
+            Some(text) => {
+                out.push_str(&text);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The inner text of the first `<tag …>…</tag>` element, or
+/// `None`. The character after the tag name must be `>`, `/` or
+/// whitespace, so `rating` never matches `ratings`.
+fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let needle = format!("<{tag}");
+    let mut from = 0usize;
+    while let Some(rel) = xml[from..].find(&needle) {
+        let start = from + rel;
+        let after = start + needle.len();
+        match xml.as_bytes().get(after) {
+            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') => {
+                let open_end = xml[after..].find('>')? + after + 1;
+                if xml.as_bytes().get(open_end.wrapping_sub(2)) == Some(&b'/') {
+                    return Some("");
+                }
+                let close = format!("</{tag}>");
+                let end = xml[open_end..].find(&close)? + open_end;
+                return Some(&xml[open_end..end]);
+            }
+            _ => from = after,
+        }
+    }
+    None
+}
+
+fn element_text(xml: &str, tag: &str) -> Option<String> {
+    element_inner(xml, tag).map(|s| xml_unescape(s.trim()))
+}
+
+fn element_texts(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(inner) = element_inner(rest, tag) {
+        let text = xml_unescape(inner.trim());
+        if !text.is_empty() {
+            out.push(text);
+        }
+        // Advance past this element's close tag.
+        let close = format!("</{tag}>");
+        match rest.find(&close) {
+            Some(pos) => rest = &rest[pos + close.len()..],
+            None => break,
+        }
+    }
+    out
+}
+
+/// Attribute value of the first `<tag …>` opening, e.g.
+/// `type="tmdb"` on `<uniqueid>`.
+fn element_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("<{tag}");
+    let start = xml.find(&needle)?;
+    let open_end = xml[start..].find('>')? + start;
+    let opening = &xml[start..open_end];
+    let key = format!("{attr}=\"");
+    let pos = opening.find(&key)? + key.len();
+    let end = opening[pos..].find('"')? + pos;
+    Some(opening[pos..end].to_string())
+}
+
+/// Parse a Kodi NFO document. Returns `None` when none of the
+/// three known root tags is present. Missing fields stay empty;
+/// a `<tmdbid>` without `<uniqueid>` is read as a tmdb
+/// uniqueid, matching what the builders write.
+pub fn parse_nfo(xml: &str) -> Option<NfoDoc> {
+    let kind = if xml.contains("<movie") {
+        NfoKind::Movie
+    } else if xml.contains("<tvshow") {
+        NfoKind::TvShow
+    } else if xml.contains("<episodedetails") {
+        NfoKind::Episode
+    } else {
+        return None;
+    };
+    let mut doc = NfoDoc {
+        kind,
+        title: element_text(xml, "title").unwrap_or_default(),
+        original_title: element_text(xml, "originaltitle").unwrap_or_default(),
+        year: element_text(xml, "year").and_then(|s| s.parse().ok()),
+        premiered: element_text(xml, "premiered").filter(|s| !s.is_empty()),
+        plot: element_text(xml, "plot").unwrap_or_default(),
+        genres: element_texts(xml, "genre"),
+        directors: element_texts(xml, "director"),
+        rating: element_text(xml, "value")
+            .and_then(|s| s.parse().ok())
+            .or_else(|| element_text(xml, "rating").and_then(|s| s.parse().ok())),
+        votes: element_text(xml, "votes").and_then(|s| s.parse().ok()),
+        show_title: element_text(xml, "showtitle").unwrap_or_default(),
+        season: element_text(xml, "season").and_then(|s| s.parse().ok()),
+        episode: element_text(xml, "episode").and_then(|s| s.parse().ok()),
+        aired: element_text(xml, "aired").filter(|s| !s.is_empty()),
+        ..NfoDoc::default()
+    };
+    // Actors: scan each <actor> block for its name/role.
+    let mut rest = xml;
+    while let Some(block) = element_inner(rest, "actor") {
+        let name = element_text(block, "name").unwrap_or_default();
+        let role = element_text(block, "role").unwrap_or_default();
+        if !name.is_empty() {
+            doc.cast.push((name, role));
+        }
+        match rest.find("</actor>") {
+            Some(pos) => rest = &rest[pos + "</actor>".len()..],
+            None => break,
+        }
+    }
+    if let Some(uid) = element_text(xml, "uniqueid").filter(|s| !s.is_empty()) {
+        doc.uniqueid = uid;
+        doc.uniqueid_type = element_attr(xml, "uniqueid", "type")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "tmdb".to_string());
+    } else if let Some(tmdbid) = element_text(xml, "tmdbid").filter(|s| !s.is_empty()) {
+        doc.uniqueid = tmdbid;
+        doc.uniqueid_type = "tmdb".to_string();
+    }
+    Some(doc)
+}
+
+/// Write an [`NfoDoc`] back as Kodi XML, in the builders' field
+/// order (title, originaltitle, year, premiered, plot, genre,
+/// director, actor, ratings, uniqueid). Episode documents use
+/// the episodedetails order (title, showtitle, season, episode,
+/// plot, aired, rating, uniqueid).
+pub fn build_nfo(doc: &NfoDoc) -> String {
+    let root = doc.kind.root_tag();
+    let mut out = nfo_header(root);
+    match doc.kind {
+        NfoKind::Episode => {
+            out.push_str(&format!("  <title>{}</title>\n", xml_escape(&doc.title)));
+            if !doc.show_title.trim().is_empty() {
+                out.push_str(&format!(
+                    "  <showtitle>{}</showtitle>\n",
+                    xml_escape(&doc.show_title)
+                ));
+            }
+            if let Some(season) = doc.season {
+                out.push_str(&format!("  <season>{season}</season>\n"));
+            }
+            if let Some(episode) = doc.episode {
+                out.push_str(&format!("  <episode>{episode}</episode>\n"));
+            }
+            if !doc.plot.trim().is_empty() {
+                out.push_str(&format!("  <plot>{}</plot>\n", xml_escape(&doc.plot)));
+            }
+            if let Some(aired) = doc.aired.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("  <aired>{}</aired>\n", xml_escape(aired)));
+            }
+            if let Some(rating) = doc.rating {
+                out.push_str(&format!("  <rating>{rating:.1}</rating>\n"));
+            }
+            if !doc.uniqueid.trim().is_empty() {
+                let uid_type = if doc.uniqueid_type.trim().is_empty() {
+                    "tmdb"
+                } else {
+                    doc.uniqueid_type.trim()
+                };
+                out.push_str(&format!(
+                    "  <uniqueid type=\"{}\">{}</uniqueid>\n",
+                    xml_escape(uid_type),
+                    xml_escape(&doc.uniqueid)
+                ));
+            }
+        }
+        _ => {
+            // Reuse the work-field writer so editor output and
+            // auto-generated output share one shape.
+            let work = NfoWork {
+                title: doc.title.clone(),
+                original_title: doc.original_title.clone(),
+                year: doc.year,
+                overview: doc.plot.clone(),
+                genres: doc.genres.clone(),
+                directors: doc.directors.clone(),
+                cast: doc.cast.clone(),
+                vote_average: doc.rating.unwrap_or(0.0),
+                vote_count: doc.votes.unwrap_or(0),
+                tmdb_id: if doc.uniqueid_type == "tmdb" {
+                    doc.uniqueid.parse().unwrap_or(0)
+                } else {
+                    0
+                },
+            };
+            // premiered sits between year and plot in Kodi
+            // files; the shared writer has no premiered slot, so
+            // splice it in after the year line when present.
+            let mut body = String::new();
+            push_work_fields(&mut body, &work, "title");
+            if doc.uniqueid_type != "tmdb" && !doc.uniqueid.trim().is_empty() {
+                // Non-TMDB uniqueid replaces the writer's tmdb
+                // pair (the writer only emits one for tmdb ids).
+                body = body.replace(
+                    &format!("  <uniqueid type=\"tmdb\">{}</uniqueid>\n", doc.uniqueid),
+                    "",
+                );
+            }
+            if let Some(date) = doc.premiered.as_deref().filter(|s| !s.trim().is_empty()) {
+                let line = format!("  <premiered>{}</premiered>\n", xml_escape(date));
+                if let Some(pos) = body.find("  <plot>") {
+                    body.insert_str(pos, &line);
+                } else {
+                    body.push_str(&line);
+                }
+            }
+            // A rating with no vote count behind it (typical
+            // for offline/home videos) still gets its plain
+            // <rating> line — the shared writer only emits one
+            // as part of a voted ratings block.
+            if doc.rating.is_some() && doc.votes.unwrap_or(0) == 0 {
+                let line = format!("  <rating>{:.1}</rating>\n", doc.rating.unwrap_or(0.0));
+                if let Some(pos) = body.find("  <uniqueid") {
+                    body.insert_str(pos, &line);
+                } else {
+                    body.push_str(&line);
+                }
+            }
+            if doc.uniqueid_type != "tmdb" && !doc.uniqueid.trim().is_empty() {
+                let uid = format!(
+                    "  <uniqueid type=\"{}\">{}</uniqueid>\n",
+                    xml_escape(&doc.uniqueid_type),
+                    xml_escape(&doc.uniqueid)
+                );
+                body.push_str(&uid);
+            }
+            out.push_str(&body);
+        }
+    }
+    out.push_str(&format!("</{root}>\n"));
+    out
+}
+
+// ---------------------------------------------------------------------------
 // tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_escape_handles_specials() {
+        assert_eq!(
+            xml_escape("Tom & Jerry <Movie> \"Q\" 'x'"),
+            "Tom &amp; Jerry &lt;Movie&gt; &quot;Q&quot; &apos;x&apos;"
+        );
+        assert_eq!(xml_escape("红楼梦"), "红楼梦");
+    }
+
+    fn sample_nfo_work() -> NfoWork {
+        NfoWork {
+            title: "美国队长4".to_string(),
+            original_title: "Captain America: Brave New World".to_string(),
+            year: Some(2025),
+            overview: "山姆接过盾牌 & 使命 <新篇>".to_string(),
+            genres: vec!["科幻".to_string(), "动作".to_string()],
+            directors: vec!["朱利叶斯·奥纳".to_string()],
+            cast: vec![("安东尼·麦凯".to_string(), "Sam Wilson".to_string())],
+            vote_average: 6.14,
+            vote_count: 1950,
+            tmdb_id: 822119,
+        }
+    }
+
+    #[test]
+    fn movie_nfo_carries_uniqueid_rating_and_genres() {
+        let nfo = build_movie_nfo(&sample_nfo_work());
+        assert!(nfo.starts_with("<?xml version=\"1.0\""));
+        assert!(nfo.contains("<movie>") && nfo.contains("</movie>"));
+        assert!(nfo.contains("<title>美国队长4</title>"));
+        assert!(nfo.contains("<originaltitle>Captain America: Brave New World</originaltitle>"));
+        assert!(nfo.contains("<year>2025</year>"));
+        assert!(nfo.contains("山姆接过盾牌 &amp; 使命 &lt;新篇&gt;"));
+        assert!(nfo.contains("<genre>科幻</genre>"));
+        assert!(nfo.contains("<genre>动作</genre>"));
+        assert!(nfo.contains("<director>朱利叶斯·奥纳</director>"));
+        assert!(nfo.contains("<name>安东尼·麦凯</name>"));
+        assert!(nfo.contains("<role>Sam Wilson</role>"));
+        assert!(nfo.contains("<uniqueid type=\"tmdb\">822119</uniqueid>"));
+        assert!(nfo.contains("<rating>6.1</rating>"));
+        assert!(nfo.contains("<votes>1950</votes>"));
+    }
+
+    #[test]
+    fn tvshow_nfo_uses_tvshow_root() {
+        let nfo = build_tvshow_nfo(&sample_nfo_work());
+        assert!(nfo.contains("<tvshow>") && nfo.contains("</tvshow>"));
+        assert!(nfo.contains("<uniqueid type=\"tmdb\">822119</uniqueid>"));
+    }
+
+    #[test]
+    fn episode_nfo_carries_season_episode_and_aired() {
+        let ep = NfoEpisode {
+            title: "太虚幻境".to_string(),
+            show_title: "红楼梦".to_string(),
+            season: 1,
+            episode: 2,
+            overview: "宝玉梦游。".to_string(),
+            air_date: Some("2010-04-29".to_string()),
+            vote_average: 6.4,
+            vote_count: 18,
+            tmdb_show_id: 8374756,
+        };
+        let nfo = build_episode_nfo(&ep);
+        assert!(nfo.contains("<episodedetails>"));
+        assert!(nfo.contains("<showtitle>红楼梦</showtitle>"));
+        assert!(nfo.contains("<season>1</season>"));
+        assert!(nfo.contains("<episode>2</episode>"));
+        assert!(nfo.contains("<aired>2010-04-29</aired>"));
+        assert!(nfo.contains("<uniqueid type=\"tmdb\">8374756</uniqueid>"));
+    }
+
+    #[test]
+    fn companion_names_preserve_stem_case() {
+        let stem = "《Jobs》(Jobs)-2160p-AVC 2.0";
+        assert_eq!(companion_nfo_name(stem), "《Jobs》(Jobs)-2160p-AVC 2.0.nfo");
+        assert_eq!(
+            companion_poster_name(stem),
+            "《Jobs》(Jobs)-2160p-AVC 2.0-poster.jpg"
+        );
+        assert_eq!(
+            companion_fanart_name("Show - S01E01 - Ep"),
+            "Show - S01E01 - Ep-fanart.jpg"
+        );
+        assert_eq!(
+            companion_logo_name("Show - S01E01 - Ep"),
+            "Show - S01E01 - Ep-logo.png"
+        );
+        assert_eq!(TVSHOW_NFO_NAME, "tvshow.nfo");
+        assert_eq!(SHOW_POSTER_NAME, "poster.jpg");
+        assert_eq!(SHOW_FANART_NAME, "fanart.jpg");
+        assert_eq!(SHOW_LOGO_NAME, "logo.png");
+    }
+
+    #[test]
+    fn nfo_round_trip_movie() {
+        let xml = build_movie_nfo(&sample_nfo_work());
+        let doc = parse_nfo(&xml).expect("generated movie nfo parses");
+        assert_eq!(doc.kind, NfoKind::Movie);
+        assert_eq!(doc.title, "美国队长4");
+        assert_eq!(doc.original_title, "Captain America: Brave New World");
+        assert_eq!(doc.year, Some(2025));
+        assert_eq!(doc.plot, "山姆接过盾牌 & 使命 <新篇>");
+        assert_eq!(doc.genres, vec!["科幻".to_string(), "动作".to_string()]);
+        assert_eq!(doc.directors, vec!["朱利叶斯·奥纳".to_string()]);
+        assert_eq!(
+            doc.cast,
+            vec![("安东尼·麦凯".to_string(), "Sam Wilson".to_string())]
+        );
+        assert_eq!(doc.rating, Some(6.1));
+        assert_eq!(doc.votes, Some(1950));
+        assert_eq!(doc.uniqueid_type, "tmdb");
+        assert_eq!(doc.uniqueid, "822119");
+        // Rebuild from the parsed doc and parse again: stable.
+        let doc2 = parse_nfo(&build_nfo(&doc)).expect("rebuilt nfo parses");
+        assert_eq!(doc2.title, doc.title);
+        assert_eq!(doc2.uniqueid, doc.uniqueid);
+        assert_eq!(doc2.genres, doc.genres);
+        assert_eq!(doc2.cast, doc.cast);
+        assert_eq!(doc2.rating, doc.rating);
+    }
+
+    #[test]
+    fn nfo_round_trip_episode() {
+        let ep = NfoEpisode {
+            title: "太虚幻境".to_string(),
+            show_title: "红楼梦".to_string(),
+            season: 1,
+            episode: 2,
+            overview: "宝玉梦游。".to_string(),
+            air_date: Some("2010-04-29".to_string()),
+            vote_average: 6.4,
+            vote_count: 18,
+            tmdb_show_id: 8374756,
+        };
+        let doc = parse_nfo(&build_episode_nfo(&ep)).expect("episode nfo parses");
+        assert_eq!(doc.kind, NfoKind::Episode);
+        assert_eq!(doc.show_title, "红楼梦");
+        assert_eq!(doc.season, Some(1));
+        assert_eq!(doc.episode, Some(2));
+        assert_eq!(doc.aired.as_deref(), Some("2010-04-29"));
+        assert_eq!(doc.uniqueid, "8374756");
+    }
+
+    #[test]
+    fn nfo_parse_tolerates_missing_fields_and_imdb_id() {
+        let xml = "<movie><title>家庭录像 &amp; 1998</title><year>1998</year>\
+                   <uniqueid type=\"imdb\">tt1234567</uniqueid></movie>";
+        let doc = parse_nfo(xml).expect("minimal nfo parses");
+        assert_eq!(doc.title, "家庭录像 & 1998");
+        assert_eq!(doc.year, Some(1998));
+        assert_eq!(doc.uniqueid_type, "imdb");
+        assert_eq!(doc.uniqueid, "tt1234567");
+        assert!(doc.genres.is_empty() && doc.cast.is_empty());
+        assert_eq!(doc.rating, None);
+        // Not an NFO at all.
+        assert!(parse_nfo("<html><body>x</body></html>").is_none());
+        // Editor rebuild keeps the imdb uniqueid and a bare rating.
+        let mut doc = doc;
+        doc.rating = Some(8.0);
+        doc.premiered = Some("1998-05-01".to_string());
+        let out = build_nfo(&doc);
+        assert!(out.contains("<uniqueid type=\"imdb\">tt1234567</uniqueid>"));
+        assert!(out.contains("<rating>8.0</rating>"));
+        assert!(out.contains("<premiered>1998-05-01</premiered>"));
+        let again = parse_nfo(&out).expect("rebuilt parses");
+        assert_eq!(again.rating, Some(8.0));
+        assert_eq!(again.premiered.as_deref(), Some("1998-05-01"));
+    }
+
+    #[test]
+    fn xml_unescape_reverses_escape() {
+        assert_eq!(xml_unescape("a &amp; b &lt;x&gt; &#65;"), "a & b <x> A");
+    }
 
     fn jobs() -> WorkTitle {
         WorkTitle {
@@ -1978,7 +2708,17 @@ mod tests {
             "[6.4] [2010] [TMDB-08374756]\u{300a}红楼梦\u{300b}/Season 01/红楼梦 - S01E01 - 第 1 集-1080p.mkv"
         );
         assert_eq!(
-            build_tv_file_name(&work, 1, 1, Some(2), Some("太虚幻境"), None, &[], "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                1,
+                Some(2),
+                Some("太虚幻境"),
+                None,
+                &[],
+                "mkv",
+                NameLang::Zh
+            ),
             "红楼梦 - S01E01-E02 - 太虚幻境.mkv"
         );
     }
@@ -2002,7 +2742,17 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
-            build_tv_file_name(&work, 1, 1, None, None, Some("2006-09-30"), &tags, "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                1,
+                None,
+                None,
+                Some("2006-09-30"),
+                &tags,
+                "mkv",
+                NameLang::Zh
+            ),
             "乡村爱情 - S01E01 - 第 1 集 (2006-09-30)-720p-AVC-8bit-AAC 2.0.mkv"
         );
         assert_eq!(
@@ -2024,24 +2774,64 @@ mod tests {
         };
         // TMDB title and air date both present.
         assert_eq!(
-            build_tv_file_name(&work, 1, 2, None, Some("太虚幻境"), Some("2010-04-29"), &[], "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                2,
+                None,
+                Some("太虚幻境"),
+                Some("2010-04-29"),
+                &[],
+                "mkv",
+                NameLang::Zh
+            ),
             "红楼梦 - S01E02 - 太虚幻境 (2010-04-29).mkv"
         );
         // Title without a date: no parenthesis segment.
         assert_eq!(
-            build_tv_file_name(&work, 1, 2, None, Some("太虚幻境"), None, &[], "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                2,
+                None,
+                Some("太虚幻境"),
+                None,
+                &[],
+                "mkv",
+                NameLang::Zh
+            ),
             "红楼梦 - S01E02 - 太虚幻境.mkv"
         );
         // An empty TMDB title falls back to the placeholder, and a
         // blank date is dropped.
         assert_eq!(
-            build_tv_file_name(&work, 2, 3, None, Some("  "), Some(""), &[], "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                2,
+                3,
+                None,
+                Some("  "),
+                Some(""),
+                &[],
+                "mkv",
+                NameLang::Zh
+            ),
             "红楼梦 - S02E03 - 第 3 集.mkv"
         );
         // Multi-episode files keep the range code and take the
         // first episode's title segment.
         assert_eq!(
-            build_tv_file_name(&work, 1, 1, Some(2), None, Some("2010-04-29"), &[], "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                1,
+                Some(2),
+                None,
+                Some("2010-04-29"),
+                &[],
+                "mkv",
+                NameLang::Zh
+            ),
             "红楼梦 - S01E01-E02 - 第 1 集 (2010-04-29).mkv"
         );
     }
@@ -2063,7 +2853,17 @@ mod tests {
         let tags = extract_tech_tags("乡村爱情.S01E01.720p.AVC.8bit.AAC 2ch 2.0.mkv");
         assert_eq!(tags, vec!["720p", "AVC", "8bit", "AAC", "2ch", "2.0"]);
         assert_eq!(
-            build_tv_file_name(&work, 1, 1, None, None, Some("2006-09-30"), &tags, "mkv", NameLang::Zh),
+            build_tv_file_name(
+                &work,
+                1,
+                1,
+                None,
+                None,
+                Some("2006-09-30"),
+                &tags,
+                "mkv",
+                NameLang::Zh
+            ),
             "乡村爱情 - S01E01 - 第 1 集 (2006-09-30)-720p-AVC-8bit-AAC 2ch 2.0.mkv"
         );
     }
@@ -2169,7 +2969,17 @@ mod tests {
             vote_count: 0,
         };
         assert_eq!(
-            build_tv_file_name(&work, 1, 1, None, None, Some("2004-11-16"), &[], "mkv", NameLang::En),
+            build_tv_file_name(
+                &work,
+                1,
+                1,
+                None,
+                None,
+                Some("2004-11-16"),
+                &[],
+                "mkv",
+                NameLang::En
+            ),
             "House - S01E01 - Episode 1 (2004-11-16).mkv"
         );
         assert_eq!(
@@ -2466,14 +3276,8 @@ path,
     #[test]
     fn numbered_group_needs_two_numeric_files() {
         // A lone numeric file proves nothing: no group.
-        assert_eq!(
-            detect_numbered_episodes(&["01.mkv"]),
-            vec![None]
-        );
-        assert_eq!(
-            detect_numbered_episodes(&["2012.mkv"]),
-            vec![None]
-        );
+        assert_eq!(detect_numbered_episodes(&["01.mkv"]), vec![None]);
+        assert_eq!(detect_numbered_episodes(&["2012.mkv"]), vec![None]);
         assert_eq!(
             detect_numbered_episodes(&["01.mkv", "Making Of.mkv"]),
             vec![None, None]
@@ -2572,7 +3376,10 @@ Input #0, matroska,webm, from 'show.mkv':
         assert_eq!(info.bit_depth.as_deref(), Some("8bit"));
         assert_eq!(info.audio_codec.as_deref(), Some("AAC"));
         assert_eq!(info.channel_tags, vec!["2ch", "2.0"]);
-        assert_eq!(info.tags(), vec!["1080p", "AVC", "8bit", "AAC", "2ch", "2.0"]);
+        assert_eq!(
+            info.tags(),
+            vec!["1080p", "AVC", "8bit", "AAC", "2ch", "2.0"]
+        );
     }
 
     #[test]
@@ -2585,7 +3392,10 @@ Input #0, matroska,webm, from 'movie.mkv':
   Stream #0:1(eng): Audio: dts (DTS-HD MA), 48000 Hz, 5.1(side), s32 (24 bit), 3800 kb/s (default)
 ";
         let info = parse_ffmpeg_info(text);
-        assert_eq!(info.tags(), vec!["2160p", "HEVC", "10bit", "DTS", "6ch", "5.1"]);
+        assert_eq!(
+            info.tags(),
+            vec!["2160p", "HEVC", "10bit", "DTS", "6ch", "5.1"]
+        );
     }
 
     #[test]
@@ -2599,7 +3409,10 @@ Input #0, matroska,webm, from 'ep.mkv':
 ";
         let info = parse_ffmpeg_info(text);
         // Not the first track — the one marked (default).
-        assert_eq!(info.tags(), vec!["720p", "AVC", "8bit", "AC3", "6ch", "5.1"]);
+        assert_eq!(
+            info.tags(),
+            vec!["720p", "AVC", "8bit", "AC3", "6ch", "5.1"]
+        );
     }
 
     #[test]

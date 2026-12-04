@@ -10,6 +10,157 @@ use serde_json::Value;
 
 const BASE: &str = "https://api.themoviedb.org/3";
 
+/// TMDB image CDN base. Posters are fetched at `w780` (plenty for
+/// a media-center poster wall and a fraction of the original's
+/// bytes); backdrops/fanart at `original` because they are shown
+/// full-screen as backgrounds. Both sizes are TMDB's standard
+/// image sizes for the paths the API returns.
+const IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
+
+/// Full poster image URL for a TMDB `poster_path` (`/abc.jpg`),
+/// or `None` when there is no poster.
+pub fn poster_url(poster_path: &str) -> Option<String> {
+    let path = poster_path.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!("{IMAGE_BASE}/w780{path}"))
+    }
+}
+
+/// Full backdrop (fanart) image URL for a TMDB `backdrop_path`,
+/// or `None` when there is no backdrop.
+pub fn backdrop_url(backdrop_path: &str) -> Option<String> {
+    let path = backdrop_path.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!("{IMAGE_BASE}/original{path}"))
+    }
+}
+
+/// Full logo image URL for a TMDB logo `file_path`, or `None`
+/// when there is no logo. Logos render small (title treatment
+/// over the fanart), so `w500` is plenty and keeps the PNG
+/// light.
+pub fn logo_url(logo_path: &str) -> Option<String> {
+    let path = logo_path.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!("{IMAGE_BASE}/w500{path}"))
+    }
+}
+
+/// The best logo `file_path` from a detail payload's
+/// `images.logos` (present when the fetch used
+/// `append_to_response=images` with `include_image_language`).
+/// Language rank: the lookup language first, then Chinese, then
+/// English, then language-neutral (no `iso_639_1`), then any;
+/// ties break on vote average, then width. Empty when the work
+/// has no logos at all.
+fn best_logo_path(v: &Value, lang: TmdbLanguage) -> String {
+    let Some(logos) = v
+        .get("images")
+        .and_then(|i| i.get("logos"))
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    let want = match lang {
+        TmdbLanguage::ZhCn => "zh",
+        TmdbLanguage::EnUs => "en",
+    };
+    let rank = |item: &Value| -> u8 {
+        match item.get("iso_639_1").and_then(Value::as_str) {
+            Some(code) if code == want => 0,
+            Some("zh") => 1,
+            Some("en") => 2,
+            None => 3,
+            Some(_) => 4,
+        }
+    };
+    let mut best: Option<&Value> = None;
+    for item in logos {
+        if str_field(item, "file_path").is_empty() {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(cur) => {
+                let (r_new, r_cur) = (rank(item), rank(cur));
+                if r_new != r_cur {
+                    r_new < r_cur
+                } else {
+                    let vote =
+                        |x: &Value| x.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
+                    let width = |x: &Value| x.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    (vote(item), width(item)) > (vote(cur), width(cur))
+                }
+            }
+        };
+        if better {
+            best = Some(item);
+        }
+    }
+    best.map(|item| str_field(item, "file_path"))
+        .unwrap_or_default()
+}
+
+/// Genre names from a detail payload's `genres` array. Search
+/// payloads carry only `genre_ids`, so they yield an empty list.
+fn genres_of(v: &Value) -> Vec<String> {
+    v.get("genres")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// (directors, cast) from a detail payload's `credits` object
+/// (present when the fetch used `append_to_response=credits`).
+/// Directors are crew with job `Director`, de-duplicated in
+/// billing order; cast is the first 12 billed actors as
+/// (name, character).
+fn credits_of(v: &Value) -> (Vec<String>, Vec<(String, String)>) {
+    let Some(credits) = v.get("credits") else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut directors: Vec<String> = Vec::new();
+    if let Some(crew) = credits.get("crew").and_then(Value::as_array) {
+        for member in crew {
+            if member.get("job").and_then(Value::as_str) == Some("Director") {
+                let name = str_field(member, "name");
+                if !name.is_empty() && !directors.contains(&name) {
+                    directors.push(name);
+                }
+            }
+        }
+    }
+    let mut cast: Vec<(String, String)> = Vec::new();
+    if let Some(items) = credits.get("cast").and_then(Value::as_array) {
+        let mut billed: Vec<&Value> = items.iter().collect();
+        billed.sort_by_key(|item| {
+            item.get("order")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX)
+        });
+        for item in billed.into_iter().take(12) {
+            let name = str_field(item, "name");
+            if !name.is_empty() {
+                cast.push((name, str_field(item, "character")));
+            }
+        }
+    }
+    (directors, cast)
+}
+
 /// Percent-encode a query parameter value (unreserved characters pass
 /// through, everything else becomes %XX of its UTF-8 bytes).
 fn url_encode(value: &str) -> String {
@@ -62,8 +213,7 @@ fn fetch_json_lang(
             .to_string();
         return Err(SourceError::Api { status, message });
     }
-    let value = parsed
-        .map_err(|e| SourceError::Parse(format!("invalid JSON from TMDB: {e}")))?;
+    let value = parsed.map_err(|e| SourceError::Parse(format!("invalid JSON from TMDB: {e}")))?;
     Ok(Some(value))
 }
 
@@ -100,6 +250,7 @@ pub fn parse_candidate(v: &Value, media_type: MediaType) -> Option<Candidate> {
             year_of(v, "release_date"),
         ),
     };
+    let (directors, cast) = credits_of(v);
     Some(Candidate {
         id,
         source: IdPlatform::Tmdb,
@@ -108,20 +259,20 @@ pub fn parse_candidate(v: &Value, media_type: MediaType) -> Option<Candidate> {
         original_title,
         year,
         overview: str_field(v, "overview"),
-        popularity: v
-            .get("popularity")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        vote_average: v
-            .get("vote_average")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        vote_count: v
-            .get("vote_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        popularity: v.get("popularity").and_then(Value::as_f64).unwrap_or(0.0),
+        vote_average: v.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0),
+        vote_count: v.get("vote_count").and_then(Value::as_u64).unwrap_or(0),
         // Filled in by the detail lookups from a second, en-US fetch.
         english_title: String::new(),
+        poster_path: str_field(v, "poster_path"),
+        backdrop_path: str_field(v, "backdrop_path"),
+        // Only detail payloads carry `images`; the language rank
+        // needs the lookup language, so `get_by_id` re-picks with
+        // it — this default (Chinese-first) serves other callers.
+        logo_path: best_logo_path(v, TmdbLanguage::ZhCn),
+        genres: genres_of(v),
+        directors,
+        cast,
     })
 }
 
@@ -166,6 +317,7 @@ pub fn parse_episodes(v: &Value) -> Vec<Episode> {
                         number,
                         title: str_field(item, "name"),
                         air_date,
+                        overview: str_field(item, "overview"),
                     })
                 })
                 .collect()
@@ -224,12 +376,24 @@ fn get_by_id(
         MediaType::Tv => format!("/tv/{id}"),
         MediaType::Movie => format!("/movie/{id}"),
     };
-    let Some(v) = fetch_json_lang(key, &path, &[], lang.query_value())? else {
+    // One localized detail call carries everything the NFO
+    // builder needs: `append_to_response=credits` folds genres'
+    // sibling credits (directors + cast) into the same payload,
+    // and `images` brings the logo candidates (posters/backdrops
+    // in `images` are ignored — the top-level paths already carry
+    // the localized picks). `include_image_language` widens the
+    // logo pool beyond the lookup language.
+    let params = [
+        ("append_to_response", "credits,images".to_string()),
+        ("include_image_language", "zh,en,null".to_string()),
+    ];
+    let Some(v) = fetch_json_lang(key, &path, &params, lang.query_value())? else {
         return Ok(None);
     };
     let Some(mut cand) = parse_candidate(&v, media_type) else {
         return Ok(None);
     };
+    cand.logo_path = best_logo_path(&v, lang);
     // The library folder format wants the en-US title next to the
     // localized one. An en-US lookup already holds it; any other
     // language fetches the same detail once more in en-US.
@@ -271,6 +435,33 @@ pub fn get_episodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_best_logo_by_language_then_vote() {
+        let v = serde_json::json!({
+            "images": { "logos": [
+                { "file_path": "/en-low.png", "iso_639_1": "en", "vote_average": 5.0, "width": 500 },
+                { "file_path": "/zh.png", "iso_639_1": "zh", "vote_average": 6.0, "width": 800 },
+                { "file_path": "/en-high.png", "iso_639_1": "en", "vote_average": 9.0, "width": 1000 },
+                { "file_path": "/neutral.png", "iso_639_1": null, "vote_average": 10.0, "width": 2000 }
+            ]}
+        });
+        // Chinese lookup: the Chinese logo wins over a
+        // higher-voted English one.
+        assert_eq!(best_logo_path(&v, TmdbLanguage::ZhCn), "/zh.png");
+        // English lookup: best English logo by vote.
+        assert_eq!(best_logo_path(&v, TmdbLanguage::EnUs), "/en-high.png");
+        // No images at all -> empty.
+        assert_eq!(
+            best_logo_path(&serde_json::json!({}), TmdbLanguage::ZhCn),
+            ""
+        );
+        assert_eq!(
+            logo_url("/x.png").as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/x.png")
+        );
+        assert_eq!(logo_url(""), None);
+    }
 
     #[test]
     fn encodes_query_values() {

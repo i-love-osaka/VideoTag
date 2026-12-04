@@ -84,6 +84,52 @@ fn movie_detail_fixture() {
     assert_eq!(c.year, Some(2025));
     assert_eq!(c.vote_average, 6.1);
     assert_eq!(c.vote_count, 1950);
+    // Detail payloads carry image paths and the genres array;
+    // without a credits append they leave directors/cast empty.
+    assert_eq!(c.poster_path, "/qRsTuVwXyZaBcDeFgHiJk.jpg");
+    assert_eq!(c.backdrop_path, "/mBcDeFgHiJkLmNoPqRsTu.jpg");
+    assert_eq!(c.genres, vec!["科幻".to_string(), "动作".to_string()]);
+    assert!(c.directors.is_empty() && c.cast.is_empty());
+    assert_eq!(
+        videotag_sources::poster_url(&c.poster_path).as_deref(),
+        Some("https://image.tmdb.org/t/p/w780/qRsTuVwXyZaBcDeFgHiJk.jpg")
+    );
+    assert_eq!(
+        videotag_sources::backdrop_url(&c.backdrop_path).as_deref(),
+        Some("https://image.tmdb.org/t/p/original/mBcDeFgHiJkLmNoPqRsTu.jpg")
+    );
+    assert_eq!(videotag_sources::poster_url(""), None);
+}
+
+#[test]
+fn detail_credits_parse_directors_and_cast() {
+    // Shape of a detail payload fetched with
+    // append_to_response=credits.
+    let v = serde_json::json!({
+        "id": 822119, "title": "美国队长4", "original_title": "Captain America: Brave New World",
+        "release_date": "2025-02-12",
+        "credits": {
+            "cast": [
+                {"name": "安东尼·麦凯", "character": "Sam Wilson", "order": 1},
+                {"name": "哈里森·福特", "character": "Thaddeus Ross", "order": 0}
+            ],
+            "crew": [
+                {"name": "朱利叶斯·奥纳", "job": "Director"},
+                {"name": "某制片", "job": "Producer"},
+                {"name": "朱利叶斯·奥纳", "job": "Director"}
+            ]
+        }
+    });
+    let c = tmdb::parse_candidate(&v, MediaType::Movie).expect("detail parses");
+    assert_eq!(c.directors, vec!["朱利叶斯·奥纳".to_string()]);
+    // Cast is in billing order (order field), not payload order.
+    assert_eq!(
+        c.cast,
+        vec![
+            ("哈里森·福特".to_string(), "Thaddeus Ross".to_string()),
+            ("安东尼·麦凯".to_string(), "Sam Wilson".to_string()),
+        ]
+    );
 }
 
 #[test]
@@ -92,6 +138,7 @@ fn season_fixture_episodes() {
     assert_eq!(eps.len(), 3);
     assert_eq!(eps[0].number, 1);
     assert_eq!(eps[0].title, "太虚幻境");
+    assert!(eps[0].overview.contains("太虚幻境"));
     assert_eq!(eps[0].air_date.as_deref(), Some("2010-06-24"));
     assert_eq!(eps[1].number, 2);
     // An empty air_date string from TMDB becomes None.

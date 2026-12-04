@@ -87,10 +87,18 @@ pub fn send(req: &Request) -> Result<(u32, String)> {
         args.push(body.to_string());
     }
     args.push(req.url.to_string());
-    let out = Command::new("curl")
-        .args(&args)
+    let mut cmd = Command::new("curl");
+    cmd.args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Windows: curl is a console program — without this flag every
+    // request flashes a console window from the GUI app.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
         .output()
         .map_err(|e| SourceError::Http(format!("cannot run curl: {e}")))?;
     if !out.status.success() {
@@ -122,4 +130,50 @@ pub fn send(req: &Request) -> Result<(u32, String)> {
 /// GET a URL, returning the HTTP status code and the body as text.
 pub fn get_status_text(url: &str) -> Result<(u32, String)> {
     send(&Request::get(url))
+}
+
+/// Download a URL straight to a file (binary-safe; used for TMDB
+/// poster/backdrop images). curl's `-f` makes any non-2xx status
+/// a hard failure and no partial file is kept on error: a failed
+/// download removes the target so a later run can retry cleanly
+/// instead of mistaking a truncated image for a landed one.
+pub fn download_to_file(url: &str, dest: &std::path::Path) -> Result<()> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsS",
+        "-m",
+        "60",
+        "-A",
+        USER_AGENT,
+        "-o",
+    ])
+    .arg(dest)
+    .arg(url)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    // Windows: curl is a console program — without this flag every
+    // download flashes a console window from the GUI app.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| SourceError::Http(format!("cannot run curl: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = std::fs::remove_file(dest);
+        return Err(SourceError::Http(format!(
+            "download failed ({}) {stderr}",
+            out.status
+        )));
+    }
+    match std::fs::metadata(dest) {
+        Ok(m) if m.len() > 0 => Ok(()),
+        _ => {
+            let _ = std::fs::remove_file(dest);
+            Err(SourceError::Http("download produced no data".to_string()))
+        }
+    }
 }

@@ -42,8 +42,8 @@ fn fetch_json(url: &str) -> Result<Option<Value>> {
             .to_string();
         return Err(SourceError::Api { status, message });
     }
-    let value = parsed
-        .map_err(|e| SourceError::Parse(format!("invalid JSON from Bangumi: {e}")))?;
+    let value =
+        parsed.map_err(|e| SourceError::Parse(format!("invalid JSON from Bangumi: {e}")))?;
     Ok(Some(value))
 }
 
@@ -104,6 +104,12 @@ pub fn parse_subject(v: &Value, chinese: bool) -> Option<Candidate> {
         vote_average,
         vote_count,
         english_title: name,
+        poster_path: String::new(),
+        backdrop_path: String::new(),
+        logo_path: String::new(),
+        genres: Vec::new(),
+        directors: Vec::new(),
+        cast: Vec::new(),
     })
 }
 
@@ -157,6 +163,7 @@ pub fn parse_episodes_page(v: &Value) -> (Vec<Episode>, u64) {
                         number,
                         title: if name_cn.is_empty() { name } else { name_cn },
                         air_date,
+                        overview: String::new(),
                     })
                 })
                 .collect()
@@ -181,20 +188,13 @@ pub fn search_subjects(query: &str, lang: TmdbLanguage) -> Result<Vec<Candidate>
     if !(200..300).contains(&status) {
         let message = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|v| {
-                v.get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+            .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| "search failed".to_string());
         return Err(SourceError::Api { status, message });
     }
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| SourceError::Parse(format!("invalid JSON from Bangumi: {e}")))?;
-    Ok(parse_search_results(
-        &value,
-        lang == TmdbLanguage::ZhCn,
-    ))
+    Ok(parse_search_results(&value, lang == TmdbLanguage::ZhCn))
 }
 
 /// Fetch one subject by Bangumi id. `Ok(None)` means Bangumi has
@@ -213,9 +213,8 @@ pub fn get_episodes(subject_id: u64) -> Result<Vec<Episode>> {
     let mut out: Vec<Episode> = Vec::new();
     let mut offset: u64 = 0;
     loop {
-        let url = format!(
-            "{BASE}/episodes?subject_id={subject_id}&type=0&limit={LIMIT}&offset={offset}"
-        );
+        let url =
+            format!("{BASE}/episodes?subject_id={subject_id}&type=0&limit={LIMIT}&offset={offset}");
         let Some(v) = fetch_json(&url)? else {
             break;
         };

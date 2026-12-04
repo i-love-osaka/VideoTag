@@ -13,7 +13,9 @@ pub mod http;
 pub mod tmdb;
 pub mod tvdb;
 
-pub use tmdb::{get_episodes, get_movie, get_tv, search_movie, search_tv};
+pub use tmdb::{
+    backdrop_url, get_episodes, get_movie, get_tv, logo_url, poster_url, search_movie, search_tv,
+};
 pub use tvdb::TvdbCredentials;
 pub use videotag_core::IdPlatform;
 
@@ -80,6 +82,24 @@ pub struct Candidate {
     /// the lookup language is not English; search results leave
     /// it empty.
     pub english_title: String,
+    /// TMDB image paths (leading slash, e.g. `/abc.jpg`); empty
+    /// when the source has none. Only TMDB fills these — TVDB /
+    /// Bangumi records leave them empty, and companion-file
+    /// generation is a TMDB-only feature.
+    pub poster_path: String,
+    pub backdrop_path: String,
+    /// Best title-treatment logo (transparent PNG path) from the
+    /// TMDB detail payload's `images.logos`, chosen by language
+    /// (lookup language, then Chinese, then English, then
+    /// language-neutral) and vote. Detail lookups only.
+    pub logo_path: String,
+    /// Genre names from a detail payload (search payloads only
+    /// carry genre ids, so search results leave this empty).
+    pub genres: Vec<String>,
+    /// Director names from TMDB credits (crew with job Director).
+    pub directors: Vec<String>,
+    /// Top cast as (actor name, character name), in billing order.
+    pub cast: Vec<(String, String)>,
 }
 
 /// One episode of a season, from `/tv/{id}/season/{n}`.
@@ -88,6 +108,10 @@ pub struct Episode {
     pub number: u32,
     pub title: String,
     pub air_date: Option<String>,
+    /// Episode synopsis (TMDB `overview`); empty when the source
+    /// has none (TVDB / Bangumi episode lists carry no synopsis
+    /// in the fields this crate reads).
+    pub overview: String,
 }
 
 #[derive(Debug)]
@@ -184,12 +208,7 @@ pub fn pick_best(cands: &[Candidate], query_title: &str, year: Option<i32>) -> O
 mod tests {
     use super::*;
 
-    fn cand(
-        title: &str,
-        original_title: &str,
-        year: Option<i32>,
-        popularity: f64,
-    ) -> Candidate {
+    fn cand(title: &str, original_title: &str, year: Option<i32>, popularity: f64) -> Candidate {
         Candidate {
             id: 1,
             source: IdPlatform::Tmdb,
@@ -202,6 +221,12 @@ mod tests {
             vote_average: 0.0,
             vote_count: 0,
             english_title: String::new(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            logo_path: String::new(),
+            genres: Vec::new(),
+            directors: Vec::new(),
+            cast: Vec::new(),
         }
     }
 
@@ -223,8 +248,18 @@ mod tests {
     #[test]
     fn original_title_can_match() {
         let cands = vec![
-            cand("美国队长4", "Captain America: Brave New World", Some(2025), 90.0),
-            cand("美国队长", "Captain America: The First Avenger", Some(2011), 95.0),
+            cand(
+                "美国队长4",
+                "Captain America: Brave New World",
+                Some(2025),
+                90.0,
+            ),
+            cand(
+                "美国队长",
+                "Captain America: The First Avenger",
+                Some(2011),
+                95.0,
+            ),
         ];
         assert_eq!(
             pick_best(&cands, "Captain America: Brave New World", None),
