@@ -222,6 +222,90 @@ fn translated_name(v: &Value, language: &str) -> Option<String> {
     })
 }
 
+/// Pick an artwork URL from an extended record's `artworks`
+/// list. TVDB artwork types: poster 2 (series) / 14 (movie),
+/// background 3 / 15, clear-logo 23 / 25. Among one kind,
+/// prefer the lookup language's text, then textless, then
+/// the highest score.
+fn artwork_of(data: &Value, types: &[u64], lang_code: &str) -> String {
+    let Some(items) = data.get("artworks").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut best: Option<(u8, f64, &str)> = None;
+    for item in items {
+        let ty = item.get("type").and_then(Value::as_u64).unwrap_or(0);
+        if !types.contains(&ty) {
+            continue;
+        }
+        let Some(url) = item
+            .get("image")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+        let lang = item.get("language").and_then(Value::as_str).unwrap_or("");
+        let rank = if lang == lang_code {
+            0
+        } else if lang.is_empty() {
+            1
+        } else {
+            2
+        };
+        let score = item.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let better = match best {
+            None => true,
+            Some((r, sc, _)) => rank < r || (rank == r && score > sc),
+        };
+        if better {
+            best = Some((rank, score, url));
+        }
+    }
+    best.map(|(_, _, u)| u.to_string()).unwrap_or_default()
+}
+
+/// People from an extended record's `characters` list:
+/// (cast as (actor, role) pairs, directors), billing order
+/// preserved, directors de-duplicated.
+fn people_of(data: &Value) -> (Vec<(String, String)>, Vec<String>) {
+    let mut cast: Vec<(String, String)> = Vec::new();
+    let mut directors: Vec<String> = Vec::new();
+    if let Some(items) = data.get("characters").and_then(Value::as_array) {
+        for item in items {
+            let person = str_field(item, "personName");
+            if person.is_empty() {
+                continue;
+            }
+            match str_field(item, "peopleType").as_str() {
+                "Director" => {
+                    if !directors.contains(&person) {
+                        directors.push(person);
+                    }
+                }
+                "Actor" | "Guest Star" => {
+                    cast.push((person, str_field(item, "name")));
+                }
+                _ => {}
+            }
+        }
+    }
+    (cast, directors)
+}
+
+/// Genre names from an extended record's `genres` list.
+fn genres_of(data: &Value) -> Vec<String> {
+    data.get("genres")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|g| str_field(g, "name"))
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parse one TVDB search result into a [`Candidate`]. Search
 /// results carry a single (usually original-language) name; the
 /// Chinese translation only arrives with the extended detail.
@@ -295,6 +379,22 @@ pub fn parse_extended(v: &Value, media_type: MediaType, chinese: bool) -> Option
     } else {
         overview_of(data)
     };
+    // Artwork and people ride along in the extended record:
+    // fill everything the NFO writer and the companion
+    // downloads need, so a TVDB match produces the same
+    // companions as a TMDB one. `image` is TVDB's own primary
+    // poster; the artworks list is the fallback and the only
+    // source of backgrounds and clear-logos.
+    let lang_code = if chinese { "zho" } else { "eng" };
+    let poster = {
+        let primary = str_field(data, "image");
+        if primary.is_empty() {
+            artwork_of(data, &[2, 14], lang_code)
+        } else {
+            primary
+        }
+    };
+    let (cast, directors) = people_of(data);
     Some(Candidate {
         id,
         source: IdPlatform::Tvdb,
@@ -307,12 +407,12 @@ pub fn parse_extended(v: &Value, media_type: MediaType, chinese: bool) -> Option
         vote_average: 0.0,
         vote_count: 0,
         english_title: name,
-        poster_path: String::new(),
-        backdrop_path: String::new(),
-        logo_path: String::new(),
-        genres: Vec::new(),
-        directors: Vec::new(),
-        cast: Vec::new(),
+        poster_path: poster,
+        backdrop_path: artwork_of(data, &[3, 15], lang_code),
+        logo_path: artwork_of(data, &[23, 25], lang_code),
+        genres: genres_of(data),
+        directors,
+        cast,
     })
 }
 

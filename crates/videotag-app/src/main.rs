@@ -312,6 +312,17 @@ struct Work {
     unrecognized: bool,
     searching: bool,
     failed: bool,
+    /// Why the last match failed, in the UI language — the
+    /// row's second line shows it next to the red "failed"
+    /// status, so a failure is diagnosable (unknown id vs
+    /// API error vs no search hits) instead of a bare word.
+    fail_reason: Option<String>,
+    /// The last search found several candidates but no
+    /// confident winner: nothing is applied (no chosen pick,
+    /// no detail, no rename preview) until the user settles
+    /// it in the candidate picker (the row's "more" button).
+    /// Rows render this state amber so it cannot be missed.
+    needs_confirm: bool,
     /// Cached candidates from the last search (picker material).
     candidates: Vec<Candidate>,
     chosen: Option<usize>,
@@ -333,6 +344,8 @@ impl Work {
             unrecognized,
             searching: false,
             failed: false,
+            fail_reason: None,
+            needs_confirm: false,
             candidates: Vec::new(),
             chosen: None,
             detail: None,
@@ -961,6 +974,26 @@ fn scan_root(root: &Path) -> (Vec<Work>, Vec<Row>) {
                     method = root_method;
                 }
             }
+            // Platform ids always inherit: a root folder tagged
+            // [TMDB-…] / [TVDB-…] / [BGM-…] IS that work, even
+            // when the file's own name parses cleanly — matching
+            // must go by the id, not by a title search.
+            {
+                let root_name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let root_parsed = videotag_core::parse_directory_name(&root_name);
+                if parsed.tmdb_id.is_none() {
+                    parsed.tmdb_id = root_parsed.tmdb_id;
+                }
+                if parsed.tvdb_id.is_none() {
+                    parsed.tvdb_id = root_parsed.tvdb_id;
+                }
+                if parsed.bgm_id.is_none() {
+                    parsed.bgm_id = root_parsed.bgm_id;
+                }
+            }
             let idx = works.len();
             let is_tv = parsed.season.is_some() || parsed.episode.is_some();
             let mut row = make_row(entry.clone(), root, idx, &root_subs, &root_comps);
@@ -1023,6 +1056,16 @@ impl SourceConfig {
 
 /// Short display name of a catalogue, for picker tags and
 /// status lines.
+/// The `<uniqueid type="…">` key for a provider, as media
+/// centers spell it.
+fn provider_key(platform: IdPlatform) -> &'static str {
+    match platform {
+        IdPlatform::Tmdb => "tmdb",
+        IdPlatform::Tvdb => "tvdb",
+        IdPlatform::Bangumi => "bangumi",
+    }
+}
+
 fn platform_label(platform: IdPlatform) -> &'static str {
     match platform {
         IdPlatform::Tmdb => "TMDB",
@@ -1079,9 +1122,11 @@ enum MatchEvent {
         chosen: usize,
         detail: Option<Candidate>,
         episodes: Vec<(u32, Vec<Episode>)>,
+        uncertain: bool,
     },
     WorkFailed {
         work: usize,
+        reason: String,
     },
     Finished {
         matched: usize,
@@ -1117,9 +1162,11 @@ enum PendingResult {
         chosen: usize,
         detail: Option<Candidate>,
         episodes: Vec<(u32, Vec<Episode>)>,
+        uncertain: bool,
     },
     Failed {
         work: usize,
+        reason: String,
     },
 }
 
@@ -1282,17 +1329,21 @@ fn fetch_detail(cfg: &SourceConfig, cand: &Candidate) -> Option<Candidate> {
 /// the other type on a miss (an id alone does not say whether
 /// its work is a series or a movie). Bangumi subjects are looked
 /// up as-is.
-fn lookup_id(cfg: &SourceConfig, platform: IdPlatform, id: u64, is_tv: bool) -> Option<Candidate> {
+fn lookup_id(
+    cfg: &SourceConfig,
+    platform: IdPlatform,
+    id: u64,
+    is_tv: bool,
+) -> Result<Option<Candidate>, String> {
     match platform {
         IdPlatform::Bangumi => {
-            let found = videotag_sources::bangumi::get_subject(id, cfg.lang)
-                .ok()
-                .flatten();
+            let found =
+                videotag_sources::bangumi::get_subject(id, cfg.lang).map_err(|e| e.to_string());
             throttle();
             found
         }
         IdPlatform::Tmdb | IdPlatform::Tvdb => {
-            let get = |mt: MediaType| -> Option<Candidate> {
+            let get = |mt: MediaType| -> Result<Option<Candidate>, String> {
                 let found = match (platform, mt) {
                     (IdPlatform::Tmdb, MediaType::Tv) => {
                         videotag_sources::get_tv(&cfg.tmdb_key, id, cfg.lang)
@@ -1311,14 +1362,17 @@ fn lookup_id(cfg: &SourceConfig, platform: IdPlatform, id: u64, is_tv: bool) -> 
                     (IdPlatform::Bangumi, _) => unreachable!(),
                 };
                 throttle();
-                found.ok().flatten()
+                found.map_err(|e| e.to_string())
             };
             let (first, second) = if is_tv {
                 (MediaType::Tv, MediaType::Movie)
             } else {
                 (MediaType::Movie, MediaType::Tv)
             };
-            get(first).or_else(|| get(second))
+            match get(first)? {
+                Some(c) => Ok(Some(c)),
+                None => get(second),
+            }
         }
     }
 }
@@ -1328,10 +1382,19 @@ type MatchOutcome = (
     usize,
     Option<Candidate>,
     Vec<(u32, Vec<Episode>)>,
+    // Several candidates and no confident winner: the UI
+    // flags the work as to-confirm instead of applying.
+    bool,
 );
 
-/// Title search on TMDB only: the structure's type first, the
-/// other type when that finds nothing (existing behavior).
+/// Title search on TMDB only. Starts narrow (the structure's
+/// type, the parsed year, page 1) and widens while no
+/// confident winner is in hand: drop the year filter, then
+/// take page 2 — a year typo or a crowded name space must not
+/// hide the real work (the 《战狼》 case). The other type is
+/// the last resort, as before. Candidates merge deduplicated
+/// by (id, media type); the confidence judgement runs over
+/// the merged set in `finish_search`.
 fn tmdb_search_match(
     cfg: &SourceConfig,
     job: &WorkJob,
@@ -1341,21 +1404,44 @@ fn tmdb_search_match(
 ) -> Option<MatchOutcome> {
     let key = &cfg.tmdb_key;
     let lang = cfg.lang;
-    let primary = if job.is_tv {
-        videotag_sources::search_tv(key, &job.title, job.year, lang)
-    } else {
-        videotag_sources::search_movie(key, &job.title, job.year, lang)
-    };
-    throttle();
-    let mut cands = primary.unwrap_or_default();
-    if cands.is_empty() {
-        let other = if job.is_tv {
-            videotag_sources::search_movie(key, &job.title, job.year, lang)
+    let search_paged = |tv: bool, year: Option<i32>, page: u32| -> Vec<Candidate> {
+        let r = if tv {
+            videotag_sources::search_tv_paged(key, &job.title, year, page, lang)
         } else {
-            videotag_sources::search_tv(key, &job.title, job.year, lang)
+            videotag_sources::search_movie_paged(key, &job.title, year, page, lang)
         };
         throttle();
-        cands = other.unwrap_or_default();
+        r.unwrap_or_default()
+    };
+    let confident = |c: &[Candidate]| -> bool {
+        videotag_sources::pick_best(c, &job.title, job.year)
+            .map(|i| videotag_sources::pick_is_confident(c, i, &job.title, job.year))
+            .unwrap_or(false)
+    };
+    fn merge(into: &mut Vec<Candidate>, more: Vec<Candidate>) {
+        for c in more {
+            if !into
+                .iter()
+                .any(|x| x.id == c.id && x.media_type == c.media_type)
+            {
+                into.push(c);
+            }
+        }
+    }
+    let mut cands = search_paged(job.is_tv, job.year, 1);
+    if !confident(&cands) && job.year.is_some() {
+        let more = search_paged(job.is_tv, None, 1);
+        merge(&mut cands, more);
+    }
+    if !confident(&cands) {
+        let more = search_paged(job.is_tv, None, 2);
+        merge(&mut cands, more);
+    }
+    if cands.is_empty() {
+        cands = search_paged(!job.is_tv, job.year, 1);
+        if cands.is_empty() {
+            cands = search_paged(!job.is_tv, None, 1);
+        }
     }
     finish_search(cfg, cands, job, report, found, sink)
 }
@@ -1421,6 +1507,8 @@ fn finish_search(
         return None;
     }
     let chosen = videotag_sources::pick_best(&cands, &job.title, job.year)?;
+    let uncertain = cands.len() > 1
+        && !videotag_sources::pick_is_confident(&cands, chosen, &job.title, job.year);
     let pick = cands[chosen].clone();
     report(PhaseMsg::Found(pick.title.clone()));
     let detail = fetch_detail(cfg, &pick);
@@ -1430,7 +1518,7 @@ fn finish_search(
     found(&cands, chosen, &detail);
     let canonical = detail.clone().unwrap_or_else(|| pick.clone());
     let episodes = fetch_episodes_for(cfg, &canonical, &job.seasons, report, sink);
-    Some((cands, chosen, detail, episodes))
+    Some((cands, chosen, detail, episodes, uncertain))
 }
 
 /// Match one work on ONE user-chosen platform (there is no
@@ -1440,26 +1528,47 @@ fn match_one(
     cfg: &SourceConfig,
     platform: IdPlatform,
     job: &WorkJob,
+    lang: Lang,
     report: &dyn Fn(PhaseMsg),
     found: &dyn Fn(&[Candidate], usize, &Option<Candidate>),
     sink: &dyn Fn(Vec<(u32, Vec<Episode>)>),
-) -> Option<MatchOutcome> {
+) -> Result<MatchOutcome, String> {
     report(PhaseMsg::Searching);
+    let label = platform_label(platform);
     if let Some(id) = job.pinned_id {
-        let cand = lookup_id(cfg, platform, id, job.is_tv)?;
+        let cand = match lookup_id(cfg, platform, id, job.is_tv) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Err(match lang {
+                    Lang::Zh => format!("{label} 上查不到 ID {id}"),
+                    Lang::En => format!("ID {id} not found on {label}"),
+                });
+            }
+            Err(e) => {
+                return Err(match lang {
+                    Lang::Zh => format!("{label} 接口出错：{e}"),
+                    Lang::En => format!("{label} error: {e}"),
+                });
+            }
+        };
         report(PhaseMsg::Found(cand.title.clone()));
         found(&[cand.clone()], 0, &Some(cand.clone()));
         let episodes = fetch_episodes_for(cfg, &cand, &job.seasons, report, sink);
-        return Some((vec![cand.clone()], 0, Some(cand), episodes));
+        // An id lookup is exact by construction: never uncertain.
+        return Ok((vec![cand.clone()], 0, Some(cand), episodes, false));
     }
     if job.title.trim().is_empty() {
-        return None;
+        return Err(t(lang, "没有可搜索的标题", "No searchable title").to_string());
     }
-    match platform {
+    let outcome = match platform {
         IdPlatform::Tmdb => tmdb_search_match(cfg, job, report, found, sink),
         IdPlatform::Tvdb => tvdb_search_match(cfg, job, report, found, sink),
         IdPlatform::Bangumi => bangumi_search_match(cfg, job, report, found, sink),
-    }
+    };
+    outcome.ok_or_else(|| match lang {
+        Lang::Zh => format!("在 {label} 上按标题没搜到"),
+        Lang::En => format!("No title match on {label}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,14 +1816,14 @@ fn nfo_work_of(cand: &Candidate) -> videotag_core::NfoWork {
         cast: cand.cast.clone(),
         vote_average: cand.vote_average,
         vote_count: cand.vote_count,
-        tmdb_id: cand.id,
+        provider_id: cand.id,
+        provider: provider_key(cand.source).to_string(),
     }
 }
 
 /// The companion plan shown on a row before execution: what
-/// already exists and will follow the rename, what will be
-/// generated/downloaded (TMDB-matched works, setting on), and
-/// the explicit skip note for non-TMDB matches.
+/// already exists and will follow the rename, and what will be
+/// generated/downloaded for the matched work (setting on).
 fn companion_note(row: &Row, work: &Work, settings: &Settings, lang: Lang) -> String {
     if row.done {
         return String::new();
@@ -1741,7 +1850,10 @@ fn companion_note(row: &Row, work: &Work, settings: &Settings, lang: Lang) -> St
     }
     if settings.companion_files {
         if let Some(cand) = work.matched() {
-            if cand.source == IdPlatform::Tmdb {
+            if matches!(
+                cand.source,
+                IdPlatform::Tmdb | IdPlatform::Tvdb | IdPlatform::Bangumi
+            ) {
                 if !has_companion(row, CompanionKind::Nfo) {
                     bits.push(t(lang, "\u{751f}\u{6210} NFO", "Generate NFO").to_string());
                 }
@@ -1835,11 +1947,6 @@ fn companion_note(row: &Row, work: &Work, settings: &Settings, lang: Lang) -> St
                         bits.push(t(lang, "\u{8986}\u{76d6} logo", "Overwrite logo").to_string());
                     }
                 }
-            } else {
-                bits.push(
-                    t(lang, "\u{975e} TMDB \u{6765}\u{6e90}\u{ff0c}\u{4e0d}\u{751f}\u{6210} NFO/\u{56fe}\u{7247}", "Non-TMDB source: no NFO/artwork")
-                        .to_string(),
-                );
             }
         }
     }
@@ -2413,6 +2520,11 @@ struct CleanupItem {
     kind: CleanupKind,
     /// The file or directory that goes to the trash.
     path: PathBuf,
+    /// Companion files that go with it (extra videos only):
+    /// the same-stem .nfo / -poster / -fanart / -logo, so a
+    /// trashed video never leaves orphaned companions behind.
+    /// Their bytes are included in `bytes`.
+    extras: Vec<PathBuf>,
     is_dir: bool,
     /// Reclaimable bytes (the file's size, or the directory's
     /// recursive total).
@@ -2500,6 +2612,7 @@ fn scan_empty_dirs(root: &Path, out: &mut Vec<CleanupItem>) {
             out.push(CleanupItem {
                 kind: CleanupKind::EmptyDir,
                 path: dir,
+                extras: Vec::new(),
                 is_dir: true,
                 bytes,
                 kept: String::new(),
@@ -2523,11 +2636,16 @@ fn scan_extra_videos(root: &Path, out: &mut Vec<CleanupItem>) {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut videos: Vec<PathBuf> = rd
+        let files: Vec<PathBuf> = rd
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .map(|e| e.path())
-            .filter(|p| VIDEO_EXTS.contains(&ext_of(p).as_str()) && !is_hidden(p))
+            .filter(|p| !is_hidden(p))
+            .collect();
+        let mut videos: Vec<PathBuf> = files
+            .iter()
+            .filter(|p| VIDEO_EXTS.contains(&ext_of(p).as_str()))
+            .cloned()
             .collect();
         videos.sort();
         if videos.len() < 2 {
@@ -2562,6 +2680,10 @@ fn scan_extra_videos(root: &Path, out: &mut Vec<CleanupItem>) {
                 None => groups.push((key, vec![(video.clone(), size)])),
             }
         }
+        // Companions already claimed by an extra video of this
+        // folder (two extras can share a stem; the files go
+        // with the first one that claims them).
+        let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for (_, mut members) in groups {
             if members.len() < 2 {
                 continue;
@@ -2572,12 +2694,37 @@ fn scan_extra_videos(root: &Path, out: &mut Vec<CleanupItem>) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let kept_stem = kept_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             for (path, size) in members.into_iter().skip(1) {
+                // The video's same-stem companions go with it —
+                // unless the KEPT video shares the stem (two
+                // encodes of one name): those companions belong
+                // to the survivor too and must stay.
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let extras: Vec<PathBuf> = if stem == kept_stem {
+                    Vec::new()
+                } else {
+                    companions_for(&path, &files)
+                        .into_iter()
+                        .filter(|c| claimed.insert(c.clone()))
+                        .collect()
+                };
+                let extra_bytes: u64 = extras
+                    .iter()
+                    .map(|c| std::fs::metadata(c).map(|m| m.len()).unwrap_or(0))
+                    .sum();
                 out.push(CleanupItem {
                     kind: CleanupKind::ExtraVideo,
                     path,
+                    extras,
                     is_dir: false,
-                    bytes: size,
+                    bytes: size + extra_bytes,
                     kept: format!("{kept_name} ({})", fmt_bytes(kept_size)),
                     checked: true,
                 });
@@ -2626,6 +2773,7 @@ fn scan_dup_works(works: &[DupWorkInfo]) -> Vec<CleanupItem> {
             out.push(CleanupItem {
                 kind: CleanupKind::DupWork,
                 path: work.dir.clone(),
+                extras: Vec::new(),
                 is_dir: true,
                 bytes: dir_bytes,
                 kept: format!(
@@ -2837,15 +2985,17 @@ fn editor_field(ui: &mut egui::Ui, label: &str, text: &mut String, rows: usize, 
     ui.add_space(8.0);
 }
 
-/// One built-in artwork set: poster (2:3) + fanart (16:9),
-/// embedded in the binary. The neutral set is only compiled in
-/// when its files were present at build time (see build.rs).
+/// One built-in artwork type: three poster (2:3) + fanart
+/// (16:9) sets, embedded in the binary. Picking the type in
+/// the editor deals one of the three sets at random. The
+/// neutral set is only compiled in when its files were
+/// present at build time (see build.rs).
 struct PresetSet {
     id: &'static str,
     label_zh: &'static str,
     label_en: &'static str,
-    poster: &'static [u8],
-    fanart: &'static [u8],
+    posters: [&'static [u8]; 3],
+    fanarts: [&'static [u8]; 3],
 }
 
 const PRESET_SETS: &[PresetSet] = &[
@@ -2853,29 +3003,61 @@ const PRESET_SETS: &[PresetSet] = &[
         id: "concert",
         label_zh: "演唱会",
         label_en: "Concert",
-        poster: include_bytes!("../assets/presets/concert-poster.jpg"),
-        fanart: include_bytes!("../assets/presets/concert-fanart.jpg"),
+        posters: [
+            include_bytes!("../assets/presets/concert-poster.jpg"),
+            include_bytes!("../assets/presets/concert-poster-2.jpg"),
+            include_bytes!("../assets/presets/concert-poster-3.jpg"),
+        ],
+        fanarts: [
+            include_bytes!("../assets/presets/concert-fanart.jpg"),
+            include_bytes!("../assets/presets/concert-fanart-2.jpg"),
+            include_bytes!("../assets/presets/concert-fanart-3.jpg"),
+        ],
     },
     PresetSet {
         id: "home",
         label_zh: "家庭视频",
         label_en: "Home video",
-        poster: include_bytes!("../assets/presets/home-poster.jpg"),
-        fanart: include_bytes!("../assets/presets/home-fanart.jpg"),
+        posters: [
+            include_bytes!("../assets/presets/home-poster.jpg"),
+            include_bytes!("../assets/presets/home-poster-2.jpg"),
+            include_bytes!("../assets/presets/home-poster-3.jpg"),
+        ],
+        fanarts: [
+            include_bytes!("../assets/presets/home-fanart.jpg"),
+            include_bytes!("../assets/presets/home-fanart-2.jpg"),
+            include_bytes!("../assets/presets/home-fanart-3.jpg"),
+        ],
     },
     PresetSet {
         id: "neutral",
         label_zh: "中性通用",
         label_en: "Neutral",
-        poster: include_bytes!("../assets/presets/neutral-poster.jpg"),
-        fanart: include_bytes!("../assets/presets/neutral-fanart.jpg"),
+        posters: [
+            include_bytes!("../assets/presets/neutral-poster.jpg"),
+            include_bytes!("../assets/presets/neutral-poster-2.jpg"),
+            include_bytes!("../assets/presets/neutral-poster-3.jpg"),
+        ],
+        fanarts: [
+            include_bytes!("../assets/presets/neutral-fanart.jpg"),
+            include_bytes!("../assets/presets/neutral-fanart-2.jpg"),
+            include_bytes!("../assets/presets/neutral-fanart-3.jpg"),
+        ],
     },
     PresetSet {
         id: "geo",
         label_zh: "淡雅几何",
         label_en: "Soft geometry",
-        poster: include_bytes!("../assets/presets/geo-poster.jpg"),
-        fanart: include_bytes!("../assets/presets/geo-fanart.jpg"),
+        posters: [
+            include_bytes!("../assets/presets/geo-poster.jpg"),
+            include_bytes!("../assets/presets/geo-poster-2.jpg"),
+            include_bytes!("../assets/presets/geo-poster-3.jpg"),
+        ],
+        fanarts: [
+            include_bytes!("../assets/presets/geo-fanart.jpg"),
+            include_bytes!("../assets/presets/geo-fanart-2.jpg"),
+            include_bytes!("../assets/presets/geo-fanart-3.jpg"),
+        ],
     },
 ];
 
@@ -2885,10 +3067,18 @@ const PRESET_SETS: &[PresetSet] = &[
 /// plain `presets/` folder). When such a file exists it wins
 /// over the embedded copy, so the Windows build can ship —
 /// and users can replace — the images as plain files.
-fn external_preset_bytes(id: &str, fanart: bool) -> Option<Vec<u8>> {
+fn external_preset_bytes(id: &str, fanart: bool, variant: usize) -> Option<Vec<u8>> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let file = format!("{}-{}.jpg", id, if fanart { "fanart" } else { "poster" });
+    let kind = if fanart { "fanart" } else { "poster" };
+    // Variant 0 keeps the original file name, so resource
+    // folders shipped before variants existed still win;
+    // variants 1 and 2 are `<id>-<kind>-2.jpg` / `-3.jpg`.
+    let file = if variant == 0 {
+        format!("{id}-{kind}.jpg")
+    } else {
+        format!("{id}-{kind}-{}.jpg", variant + 1)
+    };
     for sub in ["resources/presets", "presets"] {
         let path = dir.join(sub).join(&file);
         if let Ok(bytes) = std::fs::read(&path) {
@@ -2900,13 +3090,25 @@ fn external_preset_bytes(id: &str, fanart: bool) -> Option<Vec<u8>> {
     None
 }
 
+/// Roll which of a preset type's three sets the editor
+/// hands out: every click on a preset button deals one at
+/// random (clock-seeded; no rand dependency for one roll).
+fn roll_preset_variant() -> usize {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (nanos % 3) as usize
+}
+
 /// Where an editor artwork image comes from.
 #[derive(Clone, PartialEq)]
 enum ArtworkSource {
     /// A local file the user picked (copied on save).
     File(PathBuf),
-    /// A built-in preset set, by `PresetSet::id` (written on save).
-    Preset(&'static str),
+    /// A built-in preset: the type's `PresetSet::id` and the
+    /// dealt variant index, 0..3 (written on save).
+    Preset(&'static str, usize),
 }
 
 #[derive(Default)]
@@ -2933,7 +3135,7 @@ struct NfoEditorState {
     /// One actor per line, `Name - Role`.
     actors: String,
     rating: String,
-    /// 0 = tmdb, 1 = imdb, 2 = tvdb.
+    /// 0 = tmdb, 1 = imdb, 2 = tvdb, 3 = bangumi.
     uid_type: usize,
     uid_value: String,
     show_title: String,
@@ -2950,9 +3152,33 @@ struct NfoEditorState {
     /// Set when a save was clicked while targets exist: the
     /// next save click confirms the overwrite.
     confirm_overwrite: bool,
+    /// In-flight by-ID fetch (the editor's one online feature):
+    /// the receiving end of the lookup thread.
+    fetch_rx: Option<Receiver<std::result::Result<EditorFetched, String>>>,
 }
 
-const UID_TYPES: [&str; 3] = ["tmdb", "imdb", "tvdb"];
+/// What a finished by-ID fetch hands back: the record plus
+/// any artwork downloaded for it. The images land in temp
+/// files and are treated like user-picked files — copied
+/// next to the video on save, under the usual names.
+struct EditorFetched {
+    cand: Candidate,
+    poster: Option<PathBuf>,
+    fanart: Option<PathBuf>,
+    logo: Option<PathBuf>,
+}
+
+/// The image extension a URL points at (query stripped);
+/// `fallback` when the URL carries none we recognise.
+fn url_image_ext(url: &str, fallback: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    match path.rsplit('.').next().map(|e| e.to_lowercase()).as_deref() {
+        Some(e @ ("jpg" | "jpeg" | "png" | "webp")) => e.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+const UID_TYPES: [&str; 4] = ["tmdb", "imdb", "tvdb", "bangumi"];
 
 /// Split a comma/newline/semicolon separated form field.
 fn split_list_field(text: &str) -> Vec<String> {
@@ -3034,6 +3260,39 @@ fn editor_apply_doc(state: &mut NfoEditorState, doc: &videotag_core::NfoDoc) {
     state.aired = doc.aired.clone().unwrap_or_default();
 }
 
+/// Fill the editor form from a catalogue record fetched by
+/// ID. An episode document keeps its episode fields — the
+/// record describes the whole show, so only the show title
+/// (and the shared rating) land. Movie/show documents take
+/// the full record, and the kind follows the record's type.
+fn editor_apply_candidate(state: &mut NfoEditorState, cand: &Candidate) {
+    state.uid_type = match cand.source {
+        IdPlatform::Tmdb => 0,
+        IdPlatform::Tvdb => 2,
+        IdPlatform::Bangumi => 3,
+    };
+    state.uid_value = cand.id.to_string();
+    if cand.vote_count > 0 {
+        state.rating = format!("{:.1}", cand.vote_average);
+    }
+    if state.kind == 1 {
+        state.show_title = cand.title.clone();
+        return;
+    }
+    state.kind = if cand.media_type == MediaType::Tv {
+        2
+    } else {
+        0
+    };
+    state.title = cand.title.clone();
+    state.original_title = cand.original_title.clone();
+    state.year = cand.year.map(|y| y.to_string()).unwrap_or_default();
+    state.plot = cand.overview.clone();
+    state.genres = cand.genres.join(", ");
+    state.directors = cand.directors.join(", ");
+    state.actors = actors_field_text(&cand.cast);
+}
+
 /// Load the editor for one picked file: a video (primary flow)
 /// or an .nfo directly (secondary). A same-stem .nfo that
 /// exists is parsed into the form; otherwise the form starts
@@ -3110,7 +3369,7 @@ fn nfo_editor_doc(state: &NfoEditorState) -> videotag_core::NfoDoc {
         cast: parse_actors_field(&state.actors),
         rating: state.rating.trim().parse().ok(),
         votes: None,
-        uniqueid_type: UID_TYPES[state.uid_type.min(2)].to_string(),
+        uniqueid_type: UID_TYPES[state.uid_type.min(3)].to_string(),
         uniqueid: state.uid_value.trim().to_string(),
         show_title: state.show_title.trim().to_string(),
         season: state.season.trim().parse().ok(),
@@ -3134,11 +3393,18 @@ fn nfo_editor_artwork_target(state: &NfoEditorState, fanart: bool) -> Option<(Pa
                 .unwrap_or_else(|| "jpg".to_string());
             (ext, std::fs::read(path).ok()?)
         }
-        ArtworkSource::Preset(id) => {
+        ArtworkSource::Preset(id, variant) => {
             let wanted: &str = id;
             let set = PRESET_SETS.iter().find(|s| s.id == wanted)?;
-            let bytes = external_preset_bytes(wanted, fanart)
-                .unwrap_or_else(|| if fanart { set.fanart } else { set.poster }.to_vec());
+            let variant = (*variant).min(2);
+            let bytes = external_preset_bytes(wanted, fanart, variant).unwrap_or_else(|| {
+                if fanart {
+                    set.fanarts[variant]
+                } else {
+                    set.posters[variant]
+                }
+                .to_vec()
+            });
             ("jpg".to_string(), bytes)
         }
     };
@@ -3535,11 +3801,27 @@ impl VideoTagApp {
         self.works.extend(new_works);
         self.rows.extend(new_rows);
         self.row_index_dirty = true;
-        self.status = format!(
-            "{} {count} {}",
-            t(self.lang, "已添加", "Added"),
-            t(self.lang, "个文件。", "files.")
-        );
+        // The count that matters is the list's total: roots are
+        // applied one scan at a time (a multi-folder drop is
+        // several roots), and reporting only the LAST root's
+        // files made the status read "1 file" for a full list
+        // whenever each folder held a single movie.
+        let total = self.rows.len();
+        self.status = if total > count {
+            format!(
+                "{} {count} {}，{} {total} {}",
+                t(self.lang, "已添加", "Added"),
+                t(self.lang, "个文件", "file(s)"),
+                t(self.lang, "列表共", "list total"),
+                t(self.lang, "个文件。", "file(s).")
+            )
+        } else {
+            format!(
+                "{} {count} {}",
+                t(self.lang, "已添加", "Added"),
+                t(self.lang, "个文件。", "files.")
+            )
+        };
         self.refresh_previews();
         self.enqueue_probe(probe_paths);
     }
@@ -3740,8 +4022,17 @@ impl VideoTagApp {
             // already at the target, is never overwritten.
             let work = &self.works[row.work];
             let cand = work.matched();
-            let tmdb_cand =
-                cand.filter(|c| self.settings.companion_files && c.source == IdPlatform::Tmdb);
+            // Companion generation covers TMDB, TVDB and
+            // Bangumi matches alike — each source fills the
+            // fields it has (Bangumi: poster, no backdrop or
+            // logo), and the builders write only what exists.
+            let gen_cand = cand.filter(|c| {
+                self.settings.companion_files
+                    && matches!(
+                        c.source,
+                        IdPlatform::Tmdb | IdPlatform::Tvdb | IdPlatform::Bangumi
+                    )
+            });
             let dst_stem = video_dst
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -3762,7 +4053,7 @@ impl VideoTagApp {
             let mut show_poster_download = None;
             let mut show_fanart_download = None;
             let mut show_logo_download = None;
-            if let Some(cand) = tmdb_cand {
+            if let Some(cand) = gen_cand {
                 if !has_companion(row, CompanionKind::Nfo) {
                     let nfo_dst = dst_dir.join(videotag_core::companion_nfo_name(&dst_stem));
                     if !nfo_dst.exists() {
@@ -3780,7 +4071,8 @@ impl VideoTagApp {
                                     air_date: ep_air,
                                     vote_average: cand.vote_average,
                                     vote_count: cand.vote_count,
-                                    tmdb_show_id: cand.id,
+                                    provider_show_id: cand.id,
+                                    provider: provider_key(cand.source).to_string(),
                                 })
                             }
                             _ => videotag_core::build_movie_nfo(&nfo_work_of(cand)),
@@ -3844,15 +4136,15 @@ impl VideoTagApp {
             }
             // tvshow.nfo: once per TV work, into the target work
             // folder (the Season folder's parent). An existing
-            // one follows; a missing one is generated for TMDB
-            // matches when the setting is on.
+            // one follows; a missing one is generated for a
+            // matched work when the setting is on.
             if cand.map(|c| c.media_type) == Some(MediaType::Tv) && tvshow_handled.insert(row.work)
             {
                 if let Some(work_dir) = video_dst.parent().and_then(|p| p.parent()) {
                     let tvshow_dst = work_dir.join(videotag_core::TVSHOW_NFO_NAME);
                     if let Some(src) = find_tvshow_nfo(&row.path) {
                         tvshow_follow = Some((src, tvshow_dst));
-                    } else if let Some(cand) = tmdb_cand {
+                    } else if let Some(cand) = gen_cand {
                         if !tvshow_dst.exists() {
                             tvshow_write = Some((
                                 tvshow_dst,
@@ -3894,7 +4186,7 @@ impl VideoTagApp {
                             // (the old file is stale once it lands,
                             // unless it IS the target).
                             let fresh = if self.settings.overwrite_images {
-                                tmdb_cand.and_then(|cand| url_of(path_of(cand)))
+                                gen_cand.and_then(|cand| url_of(path_of(cand)))
                             } else {
                                 None
                             };
@@ -3908,7 +4200,7 @@ impl VideoTagApp {
                             } else {
                                 *follow_slot = Some((src, dst));
                             }
-                        } else if let Some(cand) = tmdb_cand {
+                        } else if let Some(cand) = gen_cand {
                             if !dst.exists() {
                                 if let Some(url) = url_of(path_of(cand)) {
                                     *dl_slot = Some((url, dst, Vec::new(), false));
@@ -4380,10 +4672,30 @@ impl VideoTagApp {
                 year: work.parsed.year.map(|y| y as i32),
                 pinned_id,
                 is_tv: work.is_tv,
-                seasons: self.seasons_of(idx),
+                seasons: {
+                    let mut seasons = self.seasons_of(idx);
+                    // Episode files without a season marker
+                    // (`第01集`, `- 01`) belong to season 1 —
+                    // fetch that list so their titles resolve
+                    // during the match already.
+                    if seasons.is_empty()
+                        && self
+                            .rows
+                            .iter()
+                            .any(|r| r.work == idx && r.parsed.episode.is_some())
+                    {
+                        seasons.push(1);
+                    }
+                    seasons
+                },
             });
         }
         self.batch_unrecognized = unrecognized;
+        for job in &jobs {
+            if let Some(w) = self.works.get_mut(job.work) {
+                w.needs_confirm = false;
+            }
+        }
         if jobs.is_empty() {
             self.status = if unrecognized > 0 {
                 match self.lang {
@@ -4410,6 +4722,7 @@ impl VideoTagApp {
             if let Some(w) = self.works.get_mut(job.work) {
                 w.searching = true;
                 w.failed = false;
+                w.fail_reason = None;
             }
         }
         // File-level accounting for the batch (see the field
@@ -4433,6 +4746,7 @@ impl VideoTagApp {
         self.batch_cancel.store(false, Ordering::Relaxed);
         let cancel = self.batch_cancel.clone();
         let cfg = SourceConfig::from_settings(&self.settings, self.lang);
+        let lang = self.lang;
         std::thread::spawn(move || {
             let (mut matched, mut failed) = (0, 0);
             for job in &jobs {
@@ -4474,8 +4788,8 @@ impl VideoTagApp {
                         });
                     }
                 };
-                match match_one(&cfg, platform, job, &report, &found, &sink) {
-                    Some((candidates, chosen, detail, episodes)) => {
+                match match_one(&cfg, platform, job, lang, &report, &found, &sink) {
+                    Ok((candidates, chosen, detail, episodes, uncertain)) => {
                         matched += 1;
                         let _ = tx.send(MatchEvent::WorkDone {
                             work: job.work,
@@ -4483,11 +4797,15 @@ impl VideoTagApp {
                             chosen,
                             detail,
                             episodes,
+                            uncertain,
                         });
                     }
-                    None => {
+                    Err(reason) => {
                         failed += 1;
-                        let _ = tx.send(MatchEvent::WorkFailed { work: job.work });
+                        let _ = tx.send(MatchEvent::WorkFailed {
+                            work: job.work,
+                            reason,
+                        });
                     }
                 }
             }
@@ -4657,6 +4975,7 @@ impl VideoTagApp {
                     chosen,
                     detail,
                     episodes,
+                    uncertain,
                 } => {
                     self.batch_progress.0 += 1;
                     self.batch_files_done += self.batch_work_rows.get(&work).copied().unwrap_or(0);
@@ -4669,13 +4988,15 @@ impl VideoTagApp {
                         chosen,
                         detail,
                         episodes,
+                        uncertain,
                     });
                 }
-                MatchEvent::WorkFailed { work } => {
+                MatchEvent::WorkFailed { work, reason } => {
                     self.batch_progress.0 += 1;
                     self.batch_files_failed +=
                         self.batch_work_rows.get(&work).copied().unwrap_or(0);
-                    self.pending_results.push(PendingResult::Failed { work });
+                    self.pending_results
+                        .push(PendingResult::Failed { work, reason });
                 }
                 MatchEvent::Finished { matched, failed } => {
                     self.batch_running = false;
@@ -4683,16 +5004,44 @@ impl VideoTagApp {
                     for w in self.works.iter_mut() {
                         w.searching = false;
                     }
+                    // To-confirm works are not successes: the
+                    // batch found candidates but no confident
+                    // winner, and their files stay untouched
+                    // until the user picks one.
+                    let (mut unc_works, mut unc_files) = (0usize, 0usize);
+                    for r in &self.pending_results {
+                        if let PendingResult::Done {
+                            work,
+                            uncertain: true,
+                            ..
+                        } = r
+                        {
+                            unc_works += 1;
+                            unc_files += self.batch_work_rows.get(work).copied().unwrap_or(0);
+                        }
+                    }
                     let mut status = match self.lang {
                         Lang::Zh => format!(
                             "匹配完成：成功 {} 个文件（{} 个作品），失败 {} 个文件（{} 个作品）",
-                            self.batch_files_done, matched, self.batch_files_failed, failed
+                            self.batch_files_done - unc_files,
+                            matched - unc_works,
+                            self.batch_files_failed,
+                            failed
                         ),
                         Lang::En => format!(
                             "Done: matched {} files ({} works), failed {} files ({} works)",
-                            self.batch_files_done, matched, self.batch_files_failed, failed
+                            self.batch_files_done - unc_files,
+                            matched - unc_works,
+                            self.batch_files_failed,
+                            failed
                         ),
                     };
+                    if unc_works > 0 {
+                        status.push_str(&match self.lang {
+                            Lang::Zh => format!("，待确认 {unc_works} 个作品"),
+                            Lang::En => format!(", {unc_works} work(s) to confirm"),
+                        });
+                    }
                     if self.batch_unrecognized > 0 {
                         status.push_str(&match self.lang {
                             Lang::Zh => format!("，无法识别 {}", self.batch_unrecognized),
@@ -4744,10 +5093,11 @@ impl VideoTagApp {
                         drained = true;
                         break 'frame;
                     }
-                    Some(PendingResult::Failed { work }) => {
+                    Some(PendingResult::Failed { work, reason }) => {
                         if let Some(w) = self.works.get_mut(work) {
                             w.searching = false;
                             w.failed = true;
+                            w.fail_reason = Some(reason);
                         }
                         state.works_done += 1;
                         if start.elapsed() >= budget {
@@ -4761,28 +5111,47 @@ impl VideoTagApp {
                         chosen,
                         detail,
                         episodes,
+                        uncertain,
                     }) => {
                         if let Some(w) = self.works.get_mut(work) {
                             let prev_source = w.matched().map(|c| c.source);
                             w.searching = false;
                             w.failed = false;
+                            w.fail_reason = None;
                             w.candidates = candidates;
-                            w.chosen = Some(chosen);
-                            w.detail = detail;
-                            // A re-match on a different platform
-                            // must not inherit the old platform's
-                            // episode lists (ids collide across
-                            // catalogues).
-                            if prev_source.is_some() && prev_source != w.matched().map(|c| c.source)
-                            {
+                            if uncertain {
+                                // Candidates only: no pick, no
+                                // detail, no episodes — nothing
+                                // a rename could be built from.
+                                // The user settles it in the
+                                // picker (choose_candidate
+                                // clears the flag).
+                                w.needs_confirm = true;
+                                w.chosen = None;
+                                w.detail = None;
                                 w.episodes.clear();
-                            }
-                            let canon = w.matched().map(|c| c.id);
-                            w.episodes_for = canon;
-                            for (season, eps) in episodes {
-                                w.episodes.insert(season, eps);
+                                w.episodes_for = None;
+                            } else {
+                                w.needs_confirm = false;
+                                w.chosen = Some(chosen);
+                                w.detail = detail;
+                                // A re-match on a different platform
+                                // must not inherit the old platform's
+                                // episode lists (ids collide across
+                                // catalogues).
+                                if prev_source.is_some()
+                                    && prev_source != w.matched().map(|c| c.source)
+                                {
+                                    w.episodes.clear();
+                                }
+                                let canon = w.matched().map(|c| c.id);
+                                w.episodes_for = canon;
+                                for (season, eps) in episodes {
+                                    w.episodes.insert(season, eps);
+                                }
                             }
                         }
+                        self.stamp_default_season(work);
                         let row_ids: Vec<usize> = self
                             .rows
                             .iter()
@@ -4960,6 +5329,30 @@ impl VideoTagApp {
         }
     }
 
+    /// Stamp season 1 onto this work's rows that carry an
+    /// episode number but no season, when the work's pick is a
+    /// series. Season-less episode names (`第01集`, `- 01` —
+    /// the anime norm) would otherwise fall into the movie
+    /// branch of preview building and land flat in the work
+    /// folder with no Season folder and no episode NFO.
+    /// Mirrors the scan-time default in `adopt_work_identity`.
+    fn stamp_default_season(&mut self, work_idx: usize) {
+        let is_tv = self
+            .works
+            .get(work_idx)
+            .and_then(|w| w.matched())
+            .map(|c| c.media_type == MediaType::Tv)
+            .unwrap_or(false);
+        if !is_tv {
+            return;
+        }
+        for row in self.rows.iter_mut().filter(|r| r.work == work_idx) {
+            if row.parsed.episode.is_some() && row.parsed.season.is_none() {
+                row.parsed.season = Some(1);
+            }
+        }
+    }
+
     fn choose_candidate(&mut self, work_idx: usize, cand_idx: usize) {
         let Some(w) = self.works.get_mut(work_idx) else {
             return;
@@ -4969,6 +5362,7 @@ impl VideoTagApp {
         }
         w.chosen = Some(cand_idx);
         w.failed = false;
+        w.needs_confirm = false;
         let new_id = w.candidates.get(cand_idx).map(|c| c.id);
         // Drop detail/episodes that belong to the previous pick.
         if w.detail.as_ref().map(|d| d.id) != new_id {
@@ -4978,6 +5372,7 @@ impl VideoTagApp {
             w.episodes.clear();
             w.episodes_for = None;
         }
+        self.stamp_default_season(work_idx);
         self.start_enrich(work_idx);
         self.refresh_work_previews(work_idx);
     }
@@ -6726,6 +7121,10 @@ impl eframe::App for VideoTagApp {
                             t(self.lang, "NFO 编辑器", "NFO Editor"),
                             true,
                         ) {
+                            // Every open starts brand-new and
+                            // empty, like Library Cleanup: no
+                            // video, no field carried over.
+                            self.nfo_editor = NfoEditorState::default();
                             self.show_nfo_editor = true;
                         }
                         if toolbar_button(
@@ -6967,6 +7366,19 @@ impl eframe::App for VideoTagApp {
                         (t(self.lang, "匹配中…", "Matching…").to_string(), dim_color)
                     } else if row.ep_missing {
                         (t(self.lang, "TMDB 无此集", "Not on TMDB").to_string(), amber)
+                    } else if work.needs_confirm {
+                        // Several candidates, no confident
+                        // winner: amber, and the count invites
+                        // the click on "more" that settles it.
+                        (
+                            format!(
+                                "{} · {} {}",
+                                t(self.lang, "待确认", "To confirm"),
+                                work.candidates.len(),
+                                t(self.lang, "个候选", "candidates")
+                            ),
+                            amber,
+                        )
                     } else if let Some(cand) = work.matched() {
                         let year = cand
                             .year
@@ -7011,11 +7423,20 @@ impl eframe::App for VideoTagApp {
                         } else {
                             ui.visuals().widgets.inactive.bg_fill
                         };
+                        // A to-confirm work tints its button
+                        // amber too: the button is the way out
+                        // of that state, so it should catch
+                        // the eye like the status text does.
+                        let btn_stroke = if work.needs_confirm {
+                            egui::Stroke::new(1.5, amber)
+                        } else {
+                            btn_visuals.bg_stroke
+                        };
                         painter.rect(
                             btn_rect,
                             5.0,
                             btn_fill,
-                            btn_visuals.bg_stroke,
+                            btn_stroke,
                             egui::StrokeKind::Inside,
                         );
                         let btn_color = if self.busy() {
@@ -7134,6 +7555,19 @@ impl eframe::App for VideoTagApp {
                                     ..Default::default()
                                 },
                             );
+                            if work.failed {
+                                if let Some(reason) = &work.fail_reason {
+                                    job.append(
+                                        &format!(" · {reason}"),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: font12.clone(),
+                                            color: egui::Color32::from_rgb(205, 95, 95),
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                            }
                             job.wrap.max_width = (rect.width() - 34.0 - 10.0).max(80.0);
                             job.wrap.max_rows = 1;
                             job.wrap.overflow_character = Some('\u{2026}');
@@ -7489,6 +7923,20 @@ impl VideoTagApp {
             .collect();
         for idx in &chosen {
             let item = &self.cleanup.items[*idx];
+            // Companions first, then the video itself. A failed
+            // companion is reported by name; the item still
+            // counts as trashed when the video lands.
+            for extra in &item.extras {
+                if let Err(e) = trash::delete(extra) {
+                    failed.push(format!(
+                        "{} ({e})",
+                        extra
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ));
+                }
+            }
             match trash::delete(&item.path) {
                 Ok(()) => {
                     trashed.push(item.path.clone());
@@ -7716,6 +8164,24 @@ impl VideoTagApp {
                                                     item.kept
                                                 ));
                                             }
+                                            if !item.extras.is_empty() {
+                                                let names: Vec<String> = item
+                                                    .extras
+                                                    .iter()
+                                                    .map(|c| {
+                                                        c.file_name()
+                                                            .map(|n| {
+                                                                n.to_string_lossy().into_owned()
+                                                            })
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .collect();
+                                                detail.push_str(&format!(
+                                                    " · {}：{}",
+                                                    t(lang, "配套一起删", "companions go too"),
+                                                    names.join("、")
+                                                ));
+                                            }
                                             ui.label(
                                                 egui::RichText::new(detail)
                                                     .size(12.0)
@@ -7832,6 +8298,57 @@ impl VideoTagApp {
         let mut close_clicked = false;
         let margin_top = self.field_margin_top;
         let ed = &mut self.nfo_editor;
+        // A finished by-ID fetch lands here: fill the form
+        // from the fetched record, or report why it failed.
+        let fetch_result = ed.fetch_rx.as_ref().map(|rx| rx.try_recv());
+        match fetch_result {
+            Some(Ok(Ok(fetched))) => {
+                ed.fetch_rx = None;
+                let cand = &fetched.cand;
+                let title = cand.title.clone();
+                let year = cand.year;
+                let had_artwork = !cand.poster_path.is_empty() || !cand.backdrop_path.is_empty();
+                editor_apply_candidate(ed, cand);
+                let mut images: Vec<&str> = Vec::new();
+                if let Some(path) = &fetched.poster {
+                    ed.poster = Some(ArtworkSource::File(path.clone()));
+                    images.push(t(lang, "海报", "poster"));
+                }
+                if let Some(path) = &fetched.fanart {
+                    ed.fanart = Some(ArtworkSource::File(path.clone()));
+                    images.push(t(lang, "背景", "fanart"));
+                }
+                if let Some(path) = &fetched.logo {
+                    ed.logo = Some(ArtworkSource::File(path.clone()));
+                    images.push("logo");
+                }
+                ed.confirm_overwrite = false;
+                ed.status = match year {
+                    Some(y) => format!("{}: {} ({y})", t(lang, "已拉取", "Fetched"), title),
+                    None => format!("{}: {}", t(lang, "已拉取", "Fetched"), title),
+                };
+                if !images.is_empty() {
+                    ed.status += &format!(
+                        "{}: {}",
+                        t(lang, "；图片已下载", "; images downloaded"),
+                        images.join(", ")
+                    );
+                } else if had_artwork {
+                    ed.status += t(lang, "；图片没能下载下来", "; images failed to download");
+                }
+            }
+            Some(Ok(Err(msg))) => {
+                ed.fetch_rx = None;
+                ed.status = msg;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                ed.fetch_rx = None;
+            }
+            None => {}
+        }
         // Layout (2026-12-04 revision): the window frame's right
         // margin is only 5px so the scroll area's vertical
         // scrollbar sits 5px from the window's right edge; the
@@ -7934,14 +8451,14 @@ impl VideoTagApp {
                             ui.add_space(10.0);
                             editor_field(
                                 ui,
-                                t(lang, "标题 title", "Title"),
+                                t(lang, "标题", "Title"),
                                 &mut ed.title,
                                 1,
                                 margin_top,
                             );
                             editor_field(
                                 ui,
-                                t(lang, "原标题 originaltitle", "Original title"),
+                                t(lang, "原标题", "Original title"),
                                 &mut ed.original_title,
                                 1,
                                 margin_top,
@@ -7951,7 +8468,7 @@ impl VideoTagApp {
                                     ui.set_width(150.0);
                                     editor_field(
                                         ui,
-                                        t(lang, "年份 year", "Year"),
+                                        t(lang, "年份", "Year"),
                                         &mut ed.year,
                                         1,
                                         margin_top,
@@ -7963,7 +8480,7 @@ impl VideoTagApp {
                                         ui,
                                         t(
                                             lang,
-                                            "日期 premiered（YYYY-MM-DD）",
+                                            "日期（YYYY-MM-DD）",
                                             "Date premiered (YYYY-MM-DD)",
                                         ),
                                         &mut ed.premiered,
@@ -7974,7 +8491,7 @@ impl VideoTagApp {
                                 ui.vertical(|ui| {
                                     editor_field(
                                         ui,
-                                        t(lang, "评分 rating", "Rating"),
+                                        t(lang, "评分", "Rating"),
                                         &mut ed.rating,
                                         1,
                                         margin_top,
@@ -7983,14 +8500,14 @@ impl VideoTagApp {
                             });
                             editor_field(
                                 ui,
-                                t(lang, "简介 plot", "Plot / description"),
+                                t(lang, "简介", "Plot / description"),
                                 &mut ed.plot,
                                 4,
                                 margin_top,
                             );
                             editor_field(
                                 ui,
-                                t(lang, "类型 genre（逗号分隔）", "Genres (comma-separated)"),
+                                t(lang, "类型（逗号分隔）", "Genres (comma-separated)"),
                                 &mut ed.genres,
                                 1,
                                 margin_top,
@@ -7999,7 +8516,7 @@ impl VideoTagApp {
                                 ui,
                                 t(
                                     lang,
-                                    "导演 director（逗号分隔）",
+                                    "导演（逗号分隔）",
                                     "Directors (comma-separated)",
                                 ),
                                 &mut ed.directors,
@@ -8010,7 +8527,7 @@ impl VideoTagApp {
                                 ui,
                                 t(
                                     lang,
-                                    "演员 actor（每行一位：演员 - 角色）",
+                                    "演员（每行一位：演员 - 角色）",
                                     "Actors (one per line: Name - Role)",
                                 ),
                                 &mut ed.actors,
@@ -8020,7 +8537,7 @@ impl VideoTagApp {
                             if ed.kind == 1 {
                                 editor_field(
                                     ui,
-                                    t(lang, "剧名 showtitle", "Show title"),
+                                    t(lang, "剧名", "Show title"),
                                     &mut ed.show_title,
                                     1,
                                     margin_top,
@@ -8030,7 +8547,7 @@ impl VideoTagApp {
                                         ui.set_width(120.0);
                                         editor_field(
                                             ui,
-                                            t(lang, "季 season", "Season"),
+                                            t(lang, "季", "Season"),
                                             &mut ed.season,
                                             1,
                                             margin_top,
@@ -8040,7 +8557,7 @@ impl VideoTagApp {
                                         ui.set_width(120.0);
                                         editor_field(
                                             ui,
-                                            t(lang, "集 episode", "Episode"),
+                                            t(lang, "集", "Episode"),
                                             &mut ed.episode,
                                             1,
                                             margin_top,
@@ -8049,7 +8566,7 @@ impl VideoTagApp {
                                     ui.vertical(|ui| {
                                         editor_field(
                                             ui,
-                                            t(lang, "播出日期 aired", "Aired date"),
+                                            t(lang, "播出日期", "Aired date"),
                                             &mut ed.aired,
                                             1,
                                             margin_top,
@@ -8062,13 +8579,15 @@ impl VideoTagApp {
                                 ui,
                                 t(
                                     lang,
-                                    "唯一 ID uniqueid（可留空）",
+                                    "唯一 ID（可留空）",
                                     "Unique ID (may be empty)",
                                 ),
                             );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                for (idx, label) in [(0usize, "tmdb"), (1, "imdb"), (2, "tvdb")] {
+                                for (idx, label) in
+                                    [(0usize, "tmdb"), (1, "imdb"), (2, "tvdb"), (3, "bangumi")]
+                                {
                                     if segment_button(
                                         ui,
                                         label,
@@ -8088,6 +8607,134 @@ impl VideoTagApp {
                                             bottom: 2,
                                         },
                                     ),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let fetching = ed.fetch_rx.is_some();
+                                let id_ok = ed.uid_value.trim().parse::<u64>().is_ok();
+                                let fetch_label = if fetching {
+                                    t(lang, "拉取中…", "Fetching…")
+                                } else {
+                                    t(lang, "按 ID 拉取", "Fetch by ID")
+                                };
+                                if painted_button(
+                                    ui,
+                                    fetch_label,
+                                    13.0,
+                                    egui::vec2(110.0, 28.0),
+                                    id_ok && !fetching,
+                                ) {
+                                    if ed.uid_type == 1 {
+                                        ed.status = t(
+                                            lang,
+                                            "IMDb 没有可用的公开接口，无法按 ID 拉取；ID 本身仍会写进 NFO。",
+                                            "IMDb has no usable public API to fetch from; the ID itself is still written to the NFO.",
+                                        )
+                                        .to_string();
+                                    } else {
+                                        let platform = match ed.uid_type {
+                                            2 => IdPlatform::Tvdb,
+                                            3 => IdPlatform::Bangumi,
+                                            _ => IdPlatform::Tmdb,
+                                        };
+                                        let cfg = SourceConfig::from_settings(
+                                            &self.settings,
+                                            self.lang,
+                                        );
+                                        if !cfg.platform_ready(platform) {
+                                            ed.status = t(
+                                                lang,
+                                                "这个平台还没配置好（见系统偏好），暂时拉不了。",
+                                                "This platform is not set up yet (see Preferences).",
+                                            )
+                                            .to_string();
+                                        } else if let Ok(id) =
+                                            ed.uid_value.trim().parse::<u64>()
+                                        {
+                                            let (tx, rx) = channel();
+                                            ed.fetch_rx = Some(rx);
+                                            let is_tv = ed.kind != 0;
+                                            let label = platform_label(platform);
+                                            std::thread::spawn(move || {
+                                                let result = match lookup_id(
+                                                    &cfg, platform, id, is_tv,
+                                                ) {
+                                                    Ok(Some(cand)) => {
+                                                        let mut fetched = EditorFetched {
+                                                            cand,
+                                                            poster: None,
+                                                            fanart: None,
+                                                            logo: None,
+                                                        };
+                                                        let dir = std::env::temp_dir()
+                                                            .join("videotag-editor-fetch");
+                                                        let _ =
+                                                            std::fs::create_dir_all(&dir);
+                                                        let mut grab = |url: Option<String>,
+                                                                        name: &str,
+                                                                        fallback: &str|
+                                                         -> Option<PathBuf> {
+                                                            let url = url?;
+                                                            let dst = dir.join(format!(
+                                                                "{name}.{}",
+                                                                url_image_ext(&url, fallback)
+                                                            ));
+                                                            videotag_sources::http::download_to_file(
+                                                                &url, &dst,
+                                                            )
+                                                            .ok()
+                                                            .map(|_| dst)
+                                                        };
+                                                        fetched.poster = grab(
+                                                            videotag_sources::poster_url(
+                                                                &fetched.cand.poster_path,
+                                                            ),
+                                                            "poster",
+                                                            "jpg",
+                                                        );
+                                                        fetched.fanart = grab(
+                                                            videotag_sources::backdrop_url(
+                                                                &fetched.cand.backdrop_path,
+                                                            ),
+                                                            "fanart",
+                                                            "jpg",
+                                                        );
+                                                        fetched.logo = grab(
+                                                            videotag_sources::logo_url(
+                                                                &fetched.cand.logo_path,
+                                                            ),
+                                                            "logo",
+                                                            "png",
+                                                        );
+                                                        Ok(fetched)
+                                                    }
+                                                    Ok(None) => Err(if lang == Lang::Zh {
+                                                        format!(
+                                                            "在 {label} 上查不到 ID {id}"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "ID {id} not found on {label}"
+                                                        )
+                                                    }),
+                                                    Err(e) => Err(e),
+                                                };
+                                                let _ = tx.send(result);
+                                            });
+                                        }
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                editor_inline_label(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "按上面的类型＋ID 从网上拉取资料和图片，填进表单。",
+                                        "Fetch this ID's record and images online, and fill the form.",
+                                    ),
+                                    300.0,
+                                    28.0,
                                 );
                             });
                             ui.add_space(12.0);
@@ -8138,10 +8785,19 @@ impl VideoTagApp {
                                     } else {
                                         set.label_en
                                     };
-                                    let selected = ed.poster == Some(ArtworkSource::Preset(set.id));
+                                    let selected = matches!(
+                                        &ed.poster,
+                                        Some(ArtworkSource::Preset(id, _)) if *id == set.id
+                                    );
                                     if segment_button(ui, label, selected, egui::vec2(96.0, 26.0)) {
-                                        ed.poster = Some(ArtworkSource::Preset(set.id));
-                                        ed.fanart = Some(ArtworkSource::Preset(set.id));
+                                        // Every pick deals one of
+                                        // the type's three sets at
+                                        // random.
+                                        let variant = roll_preset_variant();
+                                        ed.poster =
+                                            Some(ArtworkSource::Preset(set.id, variant));
+                                        ed.fanart =
+                                            Some(ArtworkSource::Preset(set.id, variant));
                                         ed.confirm_overwrite = false;
                                     }
                                 }
@@ -8153,16 +8809,20 @@ impl VideoTagApp {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_default(),
-                                    Some(ArtworkSource::Preset(id)) => PRESET_SETS
+                                    Some(ArtworkSource::Preset(id, variant)) => PRESET_SETS
                                         .iter()
                                         .find(|s| s.id == *id)
                                         .map(|s| {
-                                            if lang == Lang::Zh {
+                                            let label = if lang == Lang::Zh {
                                                 s.label_zh
                                             } else {
                                                 s.label_en
+                                            };
+                                            if lang == Lang::Zh {
+                                                format!("{}（第{}套）", label, variant + 1)
+                                            } else {
+                                                format!("{} (set {})", label, variant + 1)
                                             }
-                                            .to_string()
                                         })
                                         .unwrap_or_default(),
                                     None => t(lang, "（未选）", "(none)").to_string(),
@@ -8210,13 +8870,19 @@ impl VideoTagApp {
                             } else {
                                 match nfo_editor_save(ed) {
                                     Ok(written) => {
-                                        ed.confirm_overwrite = false;
-                                        ed.status = format!(
+                                        let msg = format!(
                                             "{} {} {}",
                                             t(lang, "已保存", "Saved"),
                                             written.len(),
                                             t(lang, "个文件", "file(s)")
                                         );
+                                        // Saved means done: the form
+                                        // clears back to a brand-new
+                                        // empty editor (the user's
+                                        // rule), keeping only the
+                                        // confirmation as its status.
+                                        *ed = NfoEditorState::default();
+                                        ed.status = msg;
                                     }
                                     Err(e) => {
                                         ed.status = format!(
@@ -8242,6 +8908,11 @@ impl VideoTagApp {
             });
         if close_clicked {
             open = false;
+        }
+        if !open {
+            // Auto-clear on close, matching the open rule:
+            // nothing of this session survives in the editor.
+            self.nfo_editor = NfoEditorState::default();
         }
         self.show_nfo_editor = open;
     }
@@ -8417,6 +9088,24 @@ impl VideoTagApp {
             return;
         };
         let candidates = work.candidates.clone();
+        // The work's files as they exist on disk (parent folder
+        // name + file name): the reference the user judges the
+        // candidates against — a folder name often carries the
+        // year or the original title the candidate list lacks.
+        let file_refs: Vec<(String, String)> = self
+            .rows
+            .iter()
+            .filter(|r| r.work == work_idx)
+            .map(|r| {
+                let dir = r
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (dir, r.name.clone())
+            })
+            .collect();
         let chosen = work.chosen;
         let searching = work.searching;
         let batch_running = self.batch_running;
@@ -8448,6 +9137,55 @@ impl VideoTagApp {
                 "Click a row to use it — every file of this work follows.",
             ));
             ui.add_space(6.0);
+            if !file_refs.is_empty() {
+                let weak = ui.visuals().weak_text_color();
+                ui.label(
+                    egui::RichText::new(t(
+                        lang,
+                        "现有文件（供参考）：",
+                        "On disk (for reference):",
+                    ))
+                    .size(12.0)
+                    .color(weak),
+                );
+                let shared_dir = file_refs
+                    .windows(2)
+                    .all(|w| w[0].0 == w[1].0)
+                    .then(|| file_refs[0].0.clone());
+                if let Some(dir) = &shared_dir {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}：{dir}", t(lang, "目录", "Folder")))
+                                .size(12.0)
+                                .color(weak),
+                        )
+                        .truncate(),
+                    );
+                }
+                let total = file_refs.len();
+                for (dir, name) in file_refs.iter().take(6) {
+                    let text = if shared_dir.is_some() {
+                        format!("{}：{name}", t(lang, "文件", "File"))
+                    } else {
+                        format!("{dir} / {name}")
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(weak))
+                            .truncate(),
+                    );
+                }
+                if total > 6 {
+                    ui.label(
+                        egui::RichText::new(match lang {
+                            Lang::Zh => format!("…… 共 {total} 个文件"),
+                            Lang::En => format!("…… {total} files in total"),
+                        })
+                        .size(12.0)
+                        .color(weak),
+                    );
+                }
+                ui.add_space(6.0);
+            }
             if candidates.is_empty() {
                 ui.label(if searching {
                     t(lang, "匹配中…", "Matching…")
@@ -8481,7 +9219,7 @@ impl VideoTagApp {
             let font1 = egui::FontId::proportional(14.0);
             let font2 = egui::FontId::proportional(12.0);
             egui::ScrollArea::vertical()
-                .max_height(340.0)
+                .max_height(300.0)
                 .id_salt("picker_list")
                 .show(ui, |ui| {
                     for (i, cand) in candidates.iter().enumerate() {
@@ -8522,8 +9260,20 @@ impl VideoTagApp {
                         );
                         let mut bits: Vec<String> = Vec::new();
                         // Source tag first: which catalogue this
-                        // candidate came from.
+                        // candidate came from — with its id, in
+                        // the same zero-padded tag form the
+                        // folder names carry, so the user can
+                        // verify a pick against the catalogue.
                         bits.push(platform_label(cand.source).to_string());
+                        bits.push(format!(
+                            "{}-{:08}",
+                            match cand.source {
+                                IdPlatform::Tmdb => "TMDB",
+                                IdPlatform::Tvdb => "TVDB",
+                                IdPlatform::Bangumi => "BGM",
+                            },
+                            cand.id
+                        ));
                         if !cand.original_title.is_empty() && cand.original_title != cand.title {
                             bits.push(cand.original_title.clone());
                         }
@@ -8830,10 +9580,17 @@ mod tests {
         // A movie folder with two copies: the smaller is extra.
         put(&root, "Movie A/Movie A.mkv", 300);
         put(&root, "Movie A/Movie A-720p.mkv", 100);
+        // The KEPT movie's companions: the extra copy (a
+        // different stem) must not claim them.
+        put(&root, "Movie A/Movie A.nfo", 10);
+        put(&root, "Movie A/Movie A-poster.jpg", 10);
         // A season folder: S01E01 twice (keep larger), E02 once,
         // plus numbered files that are all distinct episodes.
         put(&root, "Show/Season 01/Show S01E01.mkv", 500);
         put(&root, "Show/Season 01/Show S01E01-alt.mkv", 200);
+        // The extra episode's own companions ride along.
+        put(&root, "Show/Season 01/Show S01E01-alt.nfo", 10);
+        put(&root, "Show/Season 01/Show S01E01-alt-poster.jpg", 20);
         put(&root, "Show/Season 01/Show S01E02.mkv", 400);
         put(&root, "Nums/Season 01/01.mkv", 100);
         put(&root, "Nums/Season 01/02.mkv", 100);
@@ -8889,7 +9646,59 @@ mod tests {
         assert!(names.contains(&"2:Subs".to_string()), "{names:?}");
         // Nothing else: distinct episodes and kept files stay.
         assert_eq!(items.len(), 5, "{names:?}");
+        // The extra episode carries its two companions (and
+        // their bytes); the extra movie carries none — the
+        // same-folder .nfo / poster belong to the kept stem.
+        let alt = items
+            .iter()
+            .find(|i| i.path.ends_with("Show S01E01-alt.mkv"))
+            .unwrap();
+        assert_eq!(alt.extras.len(), 2, "{:?}", alt.extras);
+        assert_eq!(alt.bytes, 230);
+        let extra_movie = items
+            .iter()
+            .find(|i| i.path.ends_with("Movie A-720p.mkv"))
+            .unwrap();
+        assert!(extra_movie.extras.is_empty(), "{:?}", extra_movie.extras);
+        assert_eq!(extra_movie.bytes, 100);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loose_file_inherits_the_root_folders_tmdb_id() {
+        let base = cleanup_fixture("inherit");
+        let root = base.join("[6.6] [2010] [TMDB-00012155]《爱丽丝梦游仙境》(Alice in Wonderland)");
+        put(
+            &root,
+            "Alice in Wonderland-2010-1080p-x264-8bit-AAC 2ch 2.0.mp4",
+            10,
+        );
+        let (works, rows) = scan_root(&root);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].parsed.tmdb_id, Some(12155));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn added_status_reports_the_list_total_not_the_last_root() {
+        let base = cleanup_fixture("status");
+        let root_a = base.join("A");
+        let root_b = base.join("B");
+        put(&root_a, "M1/M1.mkv", 10);
+        put(&root_a, "M2/M2.mkv", 10);
+        put(&root_b, "M3/M3.mkv", 10);
+        let mut app = VideoTagApp::default();
+        let (works, rows) = scan_root(&root_a);
+        assert_eq!(rows.len(), 2);
+        app.apply_scanned_root(root_a.clone(), works, rows);
+        assert!(app.status.contains("2"), "{}", app.status);
+        let (works, rows) = scan_root(&root_b);
+        assert_eq!(rows.len(), 1);
+        app.apply_scanned_root(root_b.clone(), works, rows);
+        assert_eq!(app.rows.len(), 3);
+        assert!(app.status.contains("3"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -8961,6 +9770,68 @@ mod tests {
     }
 
     #[test]
+    fn seasonless_episode_rows_default_to_season_one_for_tv_picks() {
+        // Anime-style names: an episode number with no season
+        // marker anywhere (`第03集`). Before the pick lands the
+        // row parses with season None; a TV pick must stamp
+        // season 1 so the preview gains its Season 01 folder
+        // instead of the flat movie layout.
+        let root = PathBuf::from("/nas/lib");
+        let mut app = VideoTagApp::default();
+        let parsed = videotag_core::parse_directory_name("某番");
+        app.works.push(Work::new(parsed, Method::Id, true));
+        let file = "某番 第03集.mkv".to_string();
+        let row_parsed = videotag_core::parse_file_name(&file);
+        assert_eq!(row_parsed.episode, Some(3));
+        assert_eq!(row_parsed.season, None);
+        app.rows.push(Row {
+            path: root.join("某番").join(&file),
+            root: root.clone(),
+            work: 0,
+            name: file.clone(),
+            parsed: row_parsed,
+            subtitles: Vec::new(),
+            companions: Vec::new(),
+            companion_note: String::new(),
+            small: false,
+            media_tags: None,
+            checked: true,
+            preview: None,
+            conflict: false,
+            conflict_kind: None,
+            ep_missing: false,
+            done: false,
+            exec_error: None,
+        });
+        app.works[0].candidates = vec![videotag_sources::Candidate {
+            id: 999,
+            source: IdPlatform::Bangumi,
+            media_type: MediaType::Tv,
+            title: "某番".to_string(),
+            original_title: "某番".to_string(),
+            year: Some(2024),
+            overview: String::new(),
+            popularity: 1.0,
+            vote_average: 8.0,
+            vote_count: 10,
+            english_title: "某番".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            logo_path: String::new(),
+            genres: Vec::new(),
+            directors: Vec::new(),
+            cast: Vec::new(),
+        }];
+        app.works[0].chosen = Some(0);
+        app.stamp_default_season(0);
+        assert_eq!(app.rows[0].parsed.season, Some(1));
+        app.refresh_work_previews(0);
+        let preview = app.rows[0].preview.clone().expect("preview built");
+        assert!(preview.contains("Season 01"), "{preview}");
+        assert!(preview.contains("S01E03"), "{preview}");
+    }
+
+    #[test]
     fn apply_pass_writes_stashed_results_into_the_list() {
         let root = PathBuf::from("/nas/lib");
         let mut app = VideoTagApp::default();
@@ -9025,8 +9896,12 @@ mod tests {
                     chosen: 0,
                     detail: None,
                     episodes: vec![(1, vec![ep(1, "Pilot"), ep(2, "Second"), ep(3, "Third")])],
+                    uncertain: false,
                 },
-                PendingResult::Failed { work: 1 },
+                PendingResult::Failed {
+                    work: 1,
+                    reason: "x".to_string(),
+                },
             ]),
             current: None,
             final_status: "SUMMARY".to_string(),
@@ -10049,6 +10924,62 @@ mod tests {
     }
 
     #[test]
+    fn url_image_ext_reads_the_extension_and_falls_back() {
+        assert_eq!(url_image_ext("https://img.example/x/abc.jpg", "png"), "jpg");
+        assert_eq!(
+            url_image_ext("https://img.example/x/abc.PNG?w=500", "jpg"),
+            "png"
+        );
+        assert_eq!(url_image_ext("https://img.example/x/abc", "jpg"), "jpg");
+        assert_eq!(url_image_ext("https://img.example/x/a.bmp", "png"), "png");
+    }
+
+    #[test]
+    fn editor_fetch_by_id_fills_the_form() {
+        let cand = videotag_sources::Candidate {
+            id: 987621,
+            source: IdPlatform::Tmdb,
+            media_type: MediaType::Movie,
+            title: "拉取到的片名".to_string(),
+            original_title: "Fetched Title".to_string(),
+            year: Some(2021),
+            overview: "简介".to_string(),
+            popularity: 1.0,
+            vote_average: 7.5,
+            vote_count: 42,
+            english_title: "Fetched Title".to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            logo_path: String::new(),
+            genres: vec!["剧情".to_string()],
+            directors: vec!["某导演".to_string()],
+            cast: vec![("某演员".to_string(), "主角".to_string())],
+        };
+        // Movie document: the full record lands.
+        let mut st = NfoEditorState::default();
+        editor_apply_candidate(&mut st, &cand);
+        assert_eq!(st.kind, 0);
+        assert_eq!(st.title, "拉取到的片名");
+        assert_eq!(st.year, "2021");
+        assert_eq!(st.genres, "剧情");
+        assert_eq!(st.actors, "某演员 - 主角");
+        assert_eq!(st.rating, "7.5");
+        assert_eq!(st.uid_value, "987621");
+        assert_eq!(st.uid_type, 0);
+        // Episode document: only the show title (and rating)
+        // land; the episode's own fields stay untouched.
+        let mut ep = NfoEditorState::default();
+        ep.kind = 1;
+        ep.title = "本集标题".to_string();
+        ep.season = "1".to_string();
+        ep.episode = "3".to_string();
+        editor_apply_candidate(&mut ep, &cand);
+        assert_eq!(ep.show_title, "拉取到的片名");
+        assert_eq!(ep.title, "本集标题");
+        assert_eq!(ep.episode, "3");
+    }
+
+    #[test]
     fn nfo_editor_prefills_from_video_name() {
         let base = temp_base("editor-prefill");
         let video = base.join("My Concert 2024.mkv");
@@ -10079,7 +11010,8 @@ mod tests {
             cast: Vec::new(),
             vote_average: 7.5,
             vote_count: 10,
-            tmdb_id: 42,
+            provider_id: 42,
+            provider: "tmdb".to_string(),
         };
         std::fs::write(base.join("ep.nfo"), videotag_core::build_movie_nfo(&work)).unwrap();
         let state = nfo_editor_load(&video);
@@ -10118,11 +11050,17 @@ mod tests {
         let poster = base.join("家庭录像 2023-poster.png");
         assert!(written.contains(&poster));
         assert_eq!(std::fs::read(&poster).unwrap(), b"\x89PNG-fake-bytes");
-        // Preset sets are embedded and selectable.
+        // Preset sets are embedded and selectable: three
+        // variants per type, none empty, all different.
         assert!(PRESET_SETS.len() >= 2);
+        assert!(PRESET_SETS.iter().all(|s| s
+            .posters
+            .iter()
+            .chain(s.fanarts.iter())
+            .all(|b| !b.is_empty())));
         assert!(PRESET_SETS
             .iter()
-            .all(|s| !s.poster.is_empty() && !s.fanart.is_empty()));
+            .all(|s| s.posters[0] != s.posters[1] && s.posters[1] != s.posters[2]));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10133,11 +11071,25 @@ mod tests {
         std::fs::write(&video, b"v").unwrap();
         let mut state = nfo_editor_load(&video);
         state.title = "Live 2024".to_string();
-        state.poster = Some(ArtworkSource::Preset("concert"));
-        state.fanart = Some(ArtworkSource::Preset("concert"));
+        state.poster = Some(ArtworkSource::Preset("concert", 0));
+        state.fanart = Some(ArtworkSource::Preset("concert", 0));
         let written = nfo_editor_save(&state).unwrap();
         assert!(written.contains(&base.join("Live 2024-poster.jpg")));
         assert!(written.contains(&base.join("Live 2024-fanart.jpg")));
+        // A dealt variant writes THAT variant's bytes, not the
+        // first set's.
+        state.poster = Some(ArtworkSource::Preset("concert", 2));
+        state.fanart = Some(ArtworkSource::Preset("concert", 2));
+        nfo_editor_save(&state).unwrap();
+        let concert = PRESET_SETS.iter().find(|s| s.id == "concert").unwrap();
+        assert_eq!(
+            std::fs::read(base.join("Live 2024-poster.jpg")).unwrap(),
+            concert.posters[2]
+        );
+        assert_eq!(
+            std::fs::read(base.join("Live 2024-fanart.jpg")).unwrap(),
+            concert.fanarts[2]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

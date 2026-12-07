@@ -14,7 +14,8 @@ pub mod tmdb;
 pub mod tvdb;
 
 pub use tmdb::{
-    backdrop_url, get_episodes, get_movie, get_tv, logo_url, poster_url, search_movie, search_tv,
+    backdrop_url, get_episodes, get_movie, get_tv, logo_url, poster_url, search_movie,
+    search_movie_paged, search_tv, search_tv_paged,
 };
 pub use tvdb::TvdbCredentials;
 pub use videotag_core::IdPlatform;
@@ -204,6 +205,45 @@ pub fn pick_best(cands: &[Candidate], query_title: &str, year: Option<i32>) -> O
     best.map(|(idx, _, _)| idx)
 }
 
+/// Whether `pick_best`'s choice is solid enough to apply
+/// without asking the user: the winner must carry an
+/// exact-title hit (its title or original title equals the
+/// query after normalization), agree with the wanted year
+/// when one is known, and beat every other candidate's score
+/// outright. Anything weaker — a mere "contains" hit, a year
+/// mismatch, a tie at the top — means two different works
+/// could fit the name, which is exactly the case a human
+/// should settle (the 《战狼》 matched as 《战狼2》 failure:
+/// the sequel won on a contains hit + popularity while the
+/// real film's returned title did not equal the query).
+pub fn pick_is_confident(
+    cands: &[Candidate],
+    chosen: usize,
+    query_title: &str,
+    year: Option<i32>,
+) -> bool {
+    let Some(pick) = cands.get(chosen) else {
+        return false;
+    };
+    let query = normalize_title(query_title);
+    let exact = !query.is_empty()
+        && (normalize_title(&pick.title) == query
+            || normalize_title(&pick.original_title) == query);
+    if !exact {
+        return false;
+    }
+    if let Some(want) = year {
+        if pick.year != Some(want) {
+            return false;
+        }
+    }
+    let pick_score = score(pick, &query, year);
+    cands
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == chosen || score(c, &query, year) < pick_score)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +268,55 @@ mod tests {
             directors: Vec::new(),
             cast: Vec::new(),
         }
+    }
+
+    #[test]
+    fn confident_when_exact_title_and_year_win_outright() {
+        let cands = vec![
+            cand("战狼2", "战狼2", Some(2017), 90.0),
+            cand("战狼", "战狼", Some(2015), 10.0),
+        ];
+        let pick = pick_best(&cands, "战狼", Some(2015)).unwrap();
+        assert_eq!(pick, 1);
+        assert!(pick_is_confident(&cands, pick, "战狼", Some(2015)));
+        // No year known: the exact title still wins outright.
+        let pick = pick_best(&cands, "战狼", None).unwrap();
+        assert_eq!(pick, 1);
+        assert!(pick_is_confident(&cands, pick, "战狼", None));
+    }
+
+    #[test]
+    fn not_confident_when_the_winner_only_contains_the_query() {
+        // The reported failure shape: the real film's returned
+        // title is the English one (no exact hit anywhere), the
+        // sequel takes the contains points and the crown.
+        let cands = vec![
+            cand("战狼2", "战狼2", Some(2017), 90.0),
+            cand("Wolf Warrior", "战狼", Some(2015), 10.0),
+        ];
+        // original_title saves this one (exact hit on 原标题).
+        let pick = pick_best(&cands, "战狼", Some(2015)).unwrap();
+        assert!(pick_is_confident(&cands, pick, "战狼", Some(2015)));
+        let cands = vec![
+            cand("战狼2", "战狼2", Some(2017), 90.0),
+            cand("Wolf Warrior", "Wolf Warrior", Some(2015), 10.0),
+        ];
+        let pick = pick_best(&cands, "战狼", None).unwrap();
+        assert_eq!(pick, 0);
+        assert!(!pick_is_confident(&cands, pick, "战狼", None));
+    }
+
+    #[test]
+    fn not_confident_on_a_top_tie_or_year_mismatch() {
+        let cands = vec![
+            cand("战狼", "战狼", Some(2015), 10.0),
+            cand("战狼", "战狼", Some(2015), 10.0),
+        ];
+        let pick = pick_best(&cands, "战狼", None).unwrap();
+        assert!(!pick_is_confident(&cands, pick, "战狼", None));
+        let cands = vec![cand("战狼", "战狼", Some(2017), 10.0)];
+        let pick = pick_best(&cands, "战狼", Some(2015)).unwrap();
+        assert!(!pick_is_confident(&cands, pick, "战狼", Some(2015)));
     }
 
     #[test]

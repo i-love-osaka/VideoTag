@@ -90,6 +90,32 @@ pub fn parse_subject(v: &Value, chinese: bool) -> Option<Candidate> {
         .and_then(|r| r.get("total"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Poster: the subject's `images` set (large preferred,
+    // then common / medium / small). Bangumi has no backdrop
+    // or logo artwork.
+    let poster_path = v
+        .get("images")
+        .map(|images| {
+            ["large", "common", "medium", "small"]
+                .iter()
+                .find_map(|key| images.get(key).and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+    // Genres: the subject's `meta_tags` (curated labels like
+    // 漫画改 / 原创) are the closest thing Bangumi has to a
+    // genre list.
+    let genres = v
+        .get("meta_tags")
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     Some(Candidate {
         id,
         source: IdPlatform::Bangumi,
@@ -104,10 +130,10 @@ pub fn parse_subject(v: &Value, chinese: bool) -> Option<Candidate> {
         vote_average,
         vote_count,
         english_title: name,
-        poster_path: String::new(),
+        poster_path,
         backdrop_path: String::new(),
         logo_path: String::new(),
-        genres: Vec::new(),
+        genres,
         directors: Vec::new(),
         cast: Vec::new(),
     })
@@ -197,13 +223,77 @@ pub fn search_subjects(query: &str, lang: TmdbLanguage) -> Result<Vec<Candidate>
     Ok(parse_search_results(&value, lang == TmdbLanguage::ZhCn))
 }
 
-/// Fetch one subject by Bangumi id. `Ok(None)` means Bangumi has
-/// no such id.
-pub fn get_subject(id: u64, lang: TmdbLanguage) -> Result<Option<Candidate>> {
-    match fetch_json(&format!("{BASE}/subjects/{id}"))? {
-        Some(v) => Ok(parse_subject(&v, lang == TmdbLanguage::ZhCn)),
-        None => Ok(None),
+/// Parse a `/subjects/{id}/characters` body into the cast:
+/// (voice) actor name paired with the character played.
+/// Characters nobody voices (or entries without actors) are
+/// skipped.
+pub fn parse_characters(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(items) = v.as_array() {
+        for item in items {
+            let character = str_field(item, "name");
+            if let Some(actors) = item.get("actors").and_then(Value::as_array) {
+                for actor in actors {
+                    let name = str_field(actor, "name");
+                    if !name.is_empty() {
+                        out.push((name, character.clone()));
+                    }
+                }
+            }
+        }
     }
+    out
+}
+
+/// Parse a `/subjects/{id}/persons` body into (directors,
+/// cast). Directors are the people related as 导演 or 监督;
+/// the cast fallback (live-action subjects have no voiced
+/// characters) is the people related as 演员, with no role.
+pub fn parse_persons(v: &Value) -> (Vec<String>, Vec<(String, String)>) {
+    let mut directors = Vec::new();
+    let mut cast = Vec::new();
+    if let Some(items) = v.as_array() {
+        for item in items {
+            let name = str_field(item, "name");
+            if name.is_empty() {
+                continue;
+            }
+            match str_field(item, "relation").as_str() {
+                "导演" | "监督" => {
+                    if !directors.contains(&name) {
+                        directors.push(name);
+                    }
+                }
+                "演员" => cast.push((name, String::new())),
+                _ => {}
+            }
+        }
+    }
+    (directors, cast)
+}
+
+/// Fetch one subject by Bangumi id, enriched with its people
+/// (characters -> cast, persons -> directors) on a best-effort
+/// basis: a failed people fetch just leaves those fields
+/// empty. `Ok(None)` means Bangumi has no such id.
+pub fn get_subject(id: u64, lang: TmdbLanguage) -> Result<Option<Candidate>> {
+    let Some(v) = fetch_json(&format!("{BASE}/subjects/{id}"))? else {
+        return Ok(None);
+    };
+    let Some(mut cand) = parse_subject(&v, lang == TmdbLanguage::ZhCn) else {
+        return Ok(None);
+    };
+    if let Ok(Some(chars)) = fetch_json(&format!("{BASE}/subjects/{id}/characters")) {
+        cand.cast = parse_characters(&chars);
+    }
+    if let Ok(Some(persons)) = fetch_json(&format!("{BASE}/subjects/{id}/persons")) {
+        let (directors, cast) = parse_persons(&persons);
+        cand.directors = directors;
+        if cand.cast.is_empty() {
+            cand.cast = cast;
+        }
+    }
+    Ok(Some(cand))
 }
 
 /// Fetch a subject's whole main-story episode list (paged at

@@ -1908,9 +1908,12 @@ pub struct NfoWork {
     /// `vote_count` is non-zero.
     pub vote_average: f64,
     pub vote_count: u64,
-    /// The work's TMDB id — the `<uniqueid type="tmdb">` value
+    /// The work's id on its provider — the `<uniqueid>` value
     /// media centers key on, so it must be exact.
-    pub tmdb_id: u64,
+    pub provider_id: u64,
+    /// The provider key written as the `<uniqueid>` `type`:
+    /// "tmdb" or "tvdb".
+    pub provider: String,
 }
 
 fn nfo_header(root: &str) -> String {
@@ -1959,18 +1962,29 @@ fn push_work_fields(out: &mut String, work: &NfoWork, title_tag: &str) {
         out.push_str("  </actor>\n");
     }
     if work.vote_count > 0 {
-        out.push_str("  <ratings>\n    <rating name=\"tmdb\" max=\"10\" default=\"true\">\n");
+        out.push_str(&format!(
+            "  <ratings>\n    <rating name=\"{}\" max=\"10\" default=\"true\">\n",
+            xml_escape(&work.provider)
+        ));
         out.push_str(&format!("      <value>{:.1}</value>\n", work.vote_average));
         out.push_str(&format!("      <votes>{}</votes>\n", work.vote_count));
         out.push_str("    </rating>\n  </ratings>\n");
         out.push_str(&format!("  <rating>{:.1}</rating>\n", work.vote_average));
     }
-    if work.tmdb_id > 0 {
+    if work.provider_id > 0 {
         out.push_str(&format!(
-            "  <uniqueid type=\"tmdb\">{}</uniqueid>\n",
-            work.tmdb_id
+            "  <uniqueid type=\"{}\">{}</uniqueid>\n",
+            xml_escape(&work.provider),
+            work.provider_id
         ));
-        out.push_str(&format!("  <tmdbid>{}</tmdbid>\n", work.tmdb_id));
+        // The legacy bare element some media centers still
+        // read, for the two providers that have one.
+        if work.provider == "tmdb" || work.provider == "tvdb" {
+            out.push_str(&format!(
+                "  <{}id>{}</{}id>\n",
+                work.provider, work.provider_id, work.provider
+            ));
+        }
     }
 }
 
@@ -2009,12 +2023,16 @@ pub struct NfoEpisode {
     /// Show-level TMDB vote, repeated per episode like Kodi does.
     pub vote_average: f64,
     pub vote_count: u64,
-    /// The SHOW's TMDB id. Kodi's episodedetails uniqueid refers
-    /// to the episode on the provider when known; VideoTag does
-    /// not fetch per-episode TMDB ids, so it writes the show id
-    /// (documented here rather than inventing an episode id) —
-    /// media centers use it to anchor the episode to its show.
-    pub tmdb_show_id: u64,
+    /// The SHOW's id on the provider. Kodi's episodedetails
+    /// uniqueid refers to the episode on the provider when
+    /// known; VideoTag does not fetch per-episode ids, so it
+    /// writes the show id (documented here rather than
+    /// inventing an episode id) — media centers use it to
+    /// anchor the episode to its show.
+    pub provider_show_id: u64,
+    /// The provider key for the `<uniqueid>` `type`:
+    /// "tmdb" or "tvdb".
+    pub provider: String,
 }
 
 /// Kodi episode NFO (`<episodedetails>`), written next to the
@@ -2039,10 +2057,11 @@ pub fn build_episode_nfo(ep: &NfoEpisode) -> String {
     if ep.vote_count > 0 {
         out.push_str(&format!("  <rating>{:.1}</rating>\n", ep.vote_average));
     }
-    if ep.tmdb_show_id > 0 {
+    if ep.provider_show_id > 0 {
         out.push_str(&format!(
-            "  <uniqueid type=\"tmdb\">{}</uniqueid>\n",
-            ep.tmdb_show_id
+            "  <uniqueid type=\"{}\">{}</uniqueid>\n",
+            xml_escape(&ep.provider),
+            ep.provider_show_id
         ));
     }
     out.push_str("</episodedetails>\n");
@@ -2368,10 +2387,11 @@ pub fn build_nfo(doc: &NfoDoc) -> String {
                 cast: doc.cast.clone(),
                 vote_average: doc.rating.unwrap_or(0.0),
                 vote_count: doc.votes.unwrap_or(0),
-                tmdb_id: if doc.uniqueid_type == "tmdb" {
-                    doc.uniqueid.parse().unwrap_or(0)
+                provider_id: doc.uniqueid.parse().unwrap_or(0),
+                provider: if doc.uniqueid_type.trim().is_empty() {
+                    "tmdb".to_string()
                 } else {
-                    0
+                    doc.uniqueid_type.clone()
                 },
             };
             // premiered sits between year and plot in Kodi
@@ -2449,8 +2469,20 @@ mod tests {
             cast: vec![("安东尼·麦凯".to_string(), "Sam Wilson".to_string())],
             vote_average: 6.14,
             vote_count: 1950,
-            tmdb_id: 822119,
+            provider_id: 822119,
+            provider: "tmdb".to_string(),
         }
+    }
+
+    #[test]
+    fn movie_nfo_with_tvdb_provider_writes_tvdb_uniqueid() {
+        let mut work = sample_nfo_work();
+        work.provider_id = 81189;
+        work.provider = "tvdb".to_string();
+        let nfo = build_movie_nfo(&work);
+        assert!(nfo.contains("<uniqueid type=\"tvdb\">81189</uniqueid>"));
+        assert!(nfo.contains("<tvdbid>81189</tvdbid>"));
+        assert!(!nfo.contains("tmdb"));
     }
 
     #[test]
@@ -2490,7 +2522,8 @@ mod tests {
             air_date: Some("2010-04-29".to_string()),
             vote_average: 6.4,
             vote_count: 18,
-            tmdb_show_id: 8374756,
+            provider_show_id: 8374756,
+            provider: "tmdb".to_string(),
         };
         let nfo = build_episode_nfo(&ep);
         assert!(nfo.contains("<episodedetails>"));
@@ -2562,7 +2595,8 @@ mod tests {
             air_date: Some("2010-04-29".to_string()),
             vote_average: 6.4,
             vote_count: 18,
-            tmdb_show_id: 8374756,
+            provider_show_id: 8374756,
+            provider: "tmdb".to_string(),
         };
         let doc = parse_nfo(&build_episode_nfo(&ep)).expect("episode nfo parses");
         assert_eq!(doc.kind, NfoKind::Episode);

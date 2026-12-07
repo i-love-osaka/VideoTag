@@ -23,6 +23,9 @@ pub fn poster_url(poster_path: &str) -> Option<String> {
     let path = poster_path.trim();
     if path.is_empty() {
         None
+    } else if path.starts_with("http://") || path.starts_with("https://") {
+        // Already a full URL (TVDB artwork): use as-is.
+        Some(path.to_string())
     } else {
         Some(format!("{IMAGE_BASE}/w780{path}"))
     }
@@ -34,6 +37,9 @@ pub fn backdrop_url(backdrop_path: &str) -> Option<String> {
     let path = backdrop_path.trim();
     if path.is_empty() {
         None
+    } else if path.starts_with("http://") || path.starts_with("https://") {
+        // Already a full URL (TVDB artwork): use as-is.
+        Some(path.to_string())
     } else {
         Some(format!("{IMAGE_BASE}/original{path}"))
     }
@@ -47,6 +53,9 @@ pub fn logo_url(logo_path: &str) -> Option<String> {
     let path = logo_path.trim();
     if path.is_empty() {
         None
+    } else if path.starts_with("http://") || path.starts_with("https://") {
+        // Already a full URL (TVDB artwork): use as-is.
+        Some(path.to_string())
     } else {
         Some(format!("{IMAGE_BASE}/w500{path}"))
     }
@@ -330,13 +339,14 @@ fn search(
     media_type: MediaType,
     query: &str,
     year: Option<i32>,
+    page: u32,
     lang: TmdbLanguage,
 ) -> Result<Vec<Candidate>> {
     let (path, year_param) = match media_type {
         MediaType::Tv => ("/search/tv", "first_air_date_year"),
         MediaType::Movie => ("/search/movie", "year"),
     };
-    let mut params = vec![("query", query.to_string()), ("page", "1".to_string())];
+    let mut params = vec![("query", query.to_string()), ("page", page.to_string())];
     if let Some(y) = year {
         params.push((year_param, y.to_string()));
     }
@@ -353,7 +363,19 @@ pub fn search_tv(
     year: Option<i32>,
     lang: TmdbLanguage,
 ) -> Result<Vec<Candidate>> {
-    search(key, MediaType::Tv, query, year, lang)
+    search(key, MediaType::Tv, query, year, 1, lang)
+}
+
+/// Search TV shows, naming the results page (the caller merges
+/// pages when the first one holds no confident winner).
+pub fn search_tv_paged(
+    key: &str,
+    query: &str,
+    year: Option<i32>,
+    page: u32,
+    lang: TmdbLanguage,
+) -> Result<Vec<Candidate>> {
+    search(key, MediaType::Tv, query, year, page, lang)
 }
 
 /// Search movies by title, optionally narrowed by release year.
@@ -363,7 +385,18 @@ pub fn search_movie(
     year: Option<i32>,
     lang: TmdbLanguage,
 ) -> Result<Vec<Candidate>> {
-    search(key, MediaType::Movie, query, year, lang)
+    search(key, MediaType::Movie, query, year, 1, lang)
+}
+
+/// Search movies, naming the results page.
+pub fn search_movie_paged(
+    key: &str,
+    query: &str,
+    year: Option<i32>,
+    page: u32,
+    lang: TmdbLanguage,
+) -> Result<Vec<Candidate>> {
+    search(key, MediaType::Movie, query, year, page, lang)
 }
 
 fn get_by_id(
