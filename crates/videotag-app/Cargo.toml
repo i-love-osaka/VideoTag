@@ -1,6 +1,6 @@
 [package]
 name = "videotag-app"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 description = "VideoTag desktop app — match movies and shows on TMDB, rename into a tidy library layout."
 license = "MIT"

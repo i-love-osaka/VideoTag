@@ -2327,7 +2327,8 @@ struct ExecJob {
     show_fanart_download: Option<(String, PathBuf, Vec<PathBuf>, bool)>,
     show_logo_download: Option<(String, PathBuf, Vec<PathBuf>, bool)>,
     /// Directories to try removing once every move is done
-    /// (in-place mode with the setting on; empty otherwise).
+    /// (the delete-empty-dirs setting gates this; empty when
+    /// the setting is off).
     cleanup_dirs: Vec<PathBuf>,
 }
 
@@ -2368,6 +2369,10 @@ enum ExecEvent {
     Finished {
         done: usize,
         failed: usize,
+        /// Source folders the moves left empty and the cleanup
+        /// actually removed — reported so the user can see the
+        /// sweep happened without opening Library Cleanup.
+        cleaned: usize,
     },
 }
 
@@ -3988,7 +3993,12 @@ impl VideoTagApp {
         if self.busy() {
             return;
         }
-        let cleanup = self.settings.output_dir.is_none() && self.settings.delete_empty_dirs;
+        // Emptied-source-folder cleanup follows the setting in
+        // both modes: in-place renames and moves to an output
+        // folder alike leave the old folders behind otherwise,
+        // and the user had to sweep them with Library Cleanup
+        // after every run.
+        let cleanup = self.settings.delete_empty_dirs;
         let mut jobs: Vec<ExecJob> = Vec::new();
         // TV works get their tvshow.nfo handled once, by the
         // first executed row of the work.
@@ -4309,17 +4319,23 @@ impl VideoTagApp {
                 }
             }
             watch_active.store(false, Ordering::Relaxed);
-            // Directories the moves left empty (in-place mode
-            // only — output-mode jobs carry none): deepest first.
+            // Directories the moves left empty: deepest first.
             // `remove_dir` only succeeds on truly empty folders,
             // so anything still holding files is left alone.
             cleanup_all.sort();
             cleanup_all.dedup();
             cleanup_all.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            let mut cleaned = 0usize;
             for dir in cleanup_all {
-                let _ = std::fs::remove_dir(dir);
+                if std::fs::remove_dir(dir).is_ok() {
+                    cleaned += 1;
+                }
             }
-            let _ = tx.send(ExecEvent::Finished { done, failed });
+            let _ = tx.send(ExecEvent::Finished {
+                done,
+                failed,
+                cleaned,
+            });
         });
         self.status = t(self.lang, "开始执行…", "Executing…").to_string();
     }
@@ -4406,7 +4422,11 @@ impl VideoTagApp {
                         self.exec_progress.1
                     );
                 }
-                ExecEvent::Finished { done, failed } => {
+                ExecEvent::Finished {
+                    done,
+                    failed,
+                    cleaned,
+                } => {
                     self.exec_running = false;
                     self.exec_rx = None;
                     self.exec_current = String::new();
@@ -4417,6 +4437,14 @@ impl VideoTagApp {
                         t(self.lang, "失败", "failed"),
                         failed
                     );
+                    if cleaned > 0 {
+                        self.status.push_str(&format!(
+                            "{} {} {}",
+                            t(self.lang, "，顺带删除空目录", ", removed"),
+                            cleaned,
+                            t(self.lang, "个", " empty folder(s)")
+                        ));
+                    }
                     // A successful save empties the list: rows
                     // that fully landed
                     // leave. Failed rows stay untouched, and so
